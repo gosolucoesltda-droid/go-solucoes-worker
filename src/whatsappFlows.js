@@ -191,20 +191,18 @@ async function handleBookingFlowReply(ev, pool, contact, msg) {
     return true;
   }
 
+  // A resposta devolve os dados ao fluxo e só depois a saída é executada.
   const res = await fetch(`${APP_URL}/functions/formPageApi`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      action: 'submit', token,
-      answers: { [block.id]: { date, time, note: String(response.note || ''), confirmed: true } },
-    }),
+    body: JSON.stringify({ action: 'resume', token, response }),
     signal: AbortSignal.timeout(9000),
   }).catch(() => null);
   const out = await res?.json().catch(() => null);
-  const state = out?.ok ? (out.duplicate ? 'já registrado' : 'registrado')
-    : out?.error === 'used' ? 'já registrado'
-    : out?.error === 'no_slot' ? 'horário ocupado'
-    : (out?.error || 'falhou');
+  const state = out?.ok === false ? (out.error || 'falhou')
+    : out?.resumed ? `resposta devolvida ao fluxo (via ${out.by || 'nfm_reply'})`
+    : out?.reason === 'already_resumed' ? `já retomado por ${out.by || 'outro caminho'} — ignorado`
+    : (out?.reason || 'sem execução');
   console.log(`[FLOW] id=${ev.id} agendamento ${date} ${time} → ${state}`);
   return true;
 }

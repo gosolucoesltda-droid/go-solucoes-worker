@@ -9,20 +9,36 @@
 const { runFast } = require('./fastPath');
 const { liveTimeline } = require('./liveTimeline');
 const { ownResume, saveMessages, mergeFast } = require('./flowOwner');
+const { isBookingWait, resumePlan, bookingSubmitted } = require('./bookingGuarantee');
 
 const INTERVAL_MS = 10000;
 const nextOf = (n) => n?.next_node_id ?? n?.data?.next_node_id ?? n?.config?.next_node_id ?? null;
-const WAIT_KEYS = ['_wait_type', '_wait_config', '_wait_node_id', '_wait_timeout_at'];
+const WAIT_KEYS = ['_wait_type', '_wait_config', '_wait_node_id', '_wait_timeout_at', '_wait_guarantee_at'];
 const AI_KEYS = ['_ai_responded', '_ai_call_count', '_ai_mapped_vars'];
 
+// Vencidos pelo prazo OU pela garantia do agendamento (3 min após a criação, com resposta ausente).
+// Sem _wait_guarantee_at (a gravação do stash pode falhar), a garantia conta de
+// form_links.submitted_at + 3 minutos — o caminho "Agendou" sai em minutos, não no fim do prazo.
 const DUE_SQL = `
-  select e.id, e.company_id, e.connection_id, e.flow_id, e.contact_phone, e.current_node_id, e.context,
-         f.base44_id, f.name, f.trigger_type, f.nodes
-  from crm_flow_executions e join flows f on f.base44_id = e.flow_id and f.connection_id = e.connection_id
-  where e.status = 'waiting' and e.id not like 'rw\\_%' and e.context->>'_wait_type' in ('reply', 'ai_agent', 'flow_reply', 'form_reply')
-    and nullif(e.context->>'_wait_timeout_at', '')::timestamptz <= now()
-    and nullif(e.context->>'_wait_timeout_at', '')::timestamptz > now() - interval '7 days'
-  order by e.context->>'_wait_timeout_at' limit 30`;
+  with waiting as (
+    select e.id, e.company_id, e.connection_id, e.flow_id, e.contact_phone, e.current_node_id, e.context,
+           f.base44_id, f.name, f.trigger_type, f.nodes,
+           nullif(e.context->>'_wait_timeout_at', '')::timestamptz as timeout_at,
+           coalesce(
+             nullif(e.context->>'_wait_guarantee_at', '')::timestamptz,
+             case when e.context->'_wait_config'->>'type' = 'form_booking'
+                  then fl.submitted_at + interval '3 minutes' end
+           ) as guarantee_at
+    from crm_flow_executions e
+    join flows f on f.base44_id = e.flow_id and f.connection_id = e.connection_id
+    left join form_links fl on fl.token = e.context->'_wait_config'->>'link_token'
+    where e.status = 'waiting' and e.id not like 'rw\\_%'
+      and e.context->>'_wait_type' in ('reply', 'ai_agent', 'flow_reply', 'form_reply', 'product_reply')
+  )
+  select * from waiting
+  where (timeout_at <= now() and timeout_at > now() - interval '7 days')
+     or (guarantee_at <= now() and guarantee_at > now() - interval '7 days')
+  order by coalesce(guarantee_at, timeout_at) limit 30`;
 
 const CONTACT_SQL = `
   select id, company_id, connection_id, nome, email, empresa, telefone, bsuid, subscriber_active, automation_paused_until,
@@ -48,12 +64,39 @@ function timeoutNext(ex, node) {
 async function resolveOne(pool, ex, callBase44Function) {
   const node = (ex.nodes || []).find((n) => n.id === ex.current_node_id);
   if (!node) return; // bloco apagado do fluxo: o Base44 (reserva) resolve
-  const next = timeoutNext(ex, node);
-  const { rowCount } = await pool.query(
-    `update crm_flow_executions set status = 'running', waiting_since = null, started_at = now(), updated_at = now() where id = $1 and status = 'waiting'`, [ex.id]);
-  if (!rowCount) return;
   const isAi = ex.context._wait_type === 'ai_agent';
-  console.log(`[TIMEOUT] ${isAi ? 'IA' : 'resposta'} vencida exec=${ex.id} → ${next === false ? 'cancelar' : next || 'fim'}`);
+
+  // Agendamento: se o agendamento já foi criado, a saída é "Agendou" (garantia),
+  // mesmo que o nfm_reply nunca chegue. Sem agendamento, o prazo decide normalmente.
+  let next;
+  let path = 'prazo';
+  if (isBookingWait(ex.context)) {
+    const booked = await bookingSubmitted(pool, (ex.context._wait_config || {}).link_token);
+    // guarantee_at já vem do DUE_SQL: _wait_guarantee_at ou submitted_at + 3 min
+    const plan = resumePlan({ ctx: ex.context, node, booked, now: Date.now(), guaranteeAt: ex.guarantee_at });
+    if (!plan.resume) return; // ainda dentro do prazo/garantia: segue esperando
+    next = plan.next;
+    path = plan.by;
+  } else {
+    next = timeoutNext(ex, node);
+  }
+
+  const ctx = { ...ex.context };
+  for (const k of [...WAIT_KEYS, ...(isAi ? AI_KEYS : [])]) delete ctx[k];
+  // Trava de idempotência: o nfm_reply atrasado não retoma de novo
+  if (path === 'garantia') {
+    ctx._form_resume = {
+      by: 'garantia',
+      token: (ex.context._wait_config || {}).link_token || null,
+      node_id: ex.current_node_id || null,
+      at: new Date().toISOString(),
+    };
+  }
+  const { rowCount } = await pool.query(
+    `update crm_flow_executions set status = 'running', waiting_since = null, started_at = now(), updated_at = now(), context = $2 where id = $1 and status = 'waiting'`,
+    [ex.id, JSON.stringify(ctx)]);
+  if (!rowCount) return;
+  console.log(`[TIMEOUT] ${isAi ? 'IA' : 'resposta'} vencida exec=${ex.id} via=${path} → ${next === false ? 'cancelar' : next || 'fim'}`);
   if (isAi) {
     await pool.query(`update scheduled_jobs set status = 'completed', completed_at = now() where reference_id = $1 and status in ('pending','queued','running')`, [`ai_timeout_${ex.id}`])
       .catch((e) => console.warn('[TIMEOUT] job da IA:', e.message));
@@ -63,8 +106,6 @@ async function resolveOne(pool, ex, callBase44Function) {
       [ex.id, 'Modelo encerrado sem clique no botão de resposta.']);
     return;
   }
-  const ctx = { ...ex.context };
-  for (const k of [...WAIT_KEYS, ...(isAi ? AI_KEYS : [])]) delete ctx[k];
   if (!next) {
     await pool.query(`update crm_flow_executions set status = 'completed', completed_at = now(), context = $2, updated_at = now() where id = $1`, [ex.id, JSON.stringify(ctx)]);
     return;

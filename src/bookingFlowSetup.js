@@ -15,6 +15,8 @@ let EPHEMERAL = false;
 // Em produção, sem FLOW_BOOKING_PRIVATE_KEY: nenhuma chave é gerada nem cadastrada.
 const IS_DEV = ['development', 'dev'].includes(String(process.env.NODE_ENV || '').toLowerCase());
 const NO_KEY_MESSAGE = 'Chave de criptografia não configurada no servidor';
+// Meta recusa publicar qualquer Flow desta conta (139000/4233020) — o envio segue pelo link da Página.
+const INTEGRITY_MESSAGE = 'A Meta ainda não liberou formulários dentro do WhatsApp para esta conta. Enquanto isso, o agendamento é enviado pelo link da página.';
 
 function ensureKeys() {
   if (PRIVATE_KEY) return true;
@@ -56,6 +58,7 @@ function friendly(message) {
   if (/public.?key/i.test(m)) return 'A Meta recusou a chave de criptografia do número. Use "Recadastrar chave em todas as conexões".';
   if (/endpoint/i.test(m) && /health|ping|unreachable/i.test(m)) return 'A Meta não conseguiu falar com o servidor de agendamento. Verifique se o worker está no ar.';
   if (/json/i.test(m) && /invalid|validation/i.test(m)) return 'A Meta recusou a estrutura do formulário de agendamento.';
+  if (/integridade|integrity|139000|4233020/i.test(m)) return INTEGRITY_MESSAGE;
   return m || 'Não foi possível preparar o agendamento no WhatsApp.';
 }
 

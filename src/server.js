@@ -38,6 +38,7 @@ const { setFactsPool } = require('./crmFacts');
 const { setBotSettingsPool } = require('./botSettings');
 const { serveAudio } = require('./voiceAudio');
 const { handlePublicApi } = require('./publicApi');
+const { isIntegrationRoute, handleIntegration } = require('./integrationGateway');
 const { handleFlowApi, pilotIds } = require('./whatsappFlows');
 const { handleBookingFlow, bookingMetrics } = require('./flowBooking');
 const { versionInfo } = require('./buildInfo');
@@ -63,6 +64,9 @@ const RATE_LIMIT_GLOBAL_PAUSE_MS = 60000;  // pausa global de 60s quando rate li
 // ── Estado global ──
 let pgClient = null;  // cliente dedicado para LISTEN/NOTIFY
 let pgPool = null;    // pool para queries concorrentes (jobs em paralelo)
+// Estado real do cliente de LISTEN (o pg não expõe .connected — antes o /health
+// reportava sempre false e escondia a queda do banco).
+let listenConnected = false;
 let nextJobTimer = null;
 let isProcessing = false;
 let isScheduling = false;  // previne scheduleProcessing concorrente (notificações + reconciliação + timer)
@@ -159,6 +163,8 @@ const server = http.createServer(async (req, res) => {
 
   // API pública (mesmas rotas de gocrm.pro/functions/<nome>)
   if (url.pathname.startsWith('/functions/')) {
+    // Integrações de pagamento (Mercado Pago, Stripe) entram pelo Railway
+    if (isIntegrationRoute(url)) return handleIntegration(req, res, url);
     return handlePublicApi(req, res, url, pgPool, callBase44Function);
   }
 
@@ -167,12 +173,35 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ── /health ──
-function healthHandler(req, res) {
+// pg_connected é o banco de verdade: SELECT 1 no pool com limite de 2s.
+// O cliente de LISTEN/NOTIFY tem campo próprio (listen_connected).
+async function healthHandler(req, res) {
+  const t0 = Date.now();
+  let dbOk = false;
+  let dbError = null;
+  if (!pgPool) {
+    dbError = 'pool não iniciado';
+  } else {
+    try {
+      await Promise.race([
+        pgPool.query('select 1 as ok'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('sem resposta em 2s')), 2000)),
+      ]);
+      dbOk = true;
+    } catch (e) {
+      dbError = e.message;
+    }
+  }
+  const dbMs = Date.now() - t0;
+
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({
     ok: true,
     worker_id: WORKER_ID,
-    pg_connected: pgClient?.connected || false,
+    pg_connected: dbOk,
+    pg_latency_ms: dbMs,
+    pg_error: dbError,
+    listen_connected: listenConnected,
     pg_pool_total: pgPool?.totalCount || 0,
     pg_pool_idle: pgPool?.idleCount || 0,
     is_processing: isProcessing,
@@ -350,8 +379,10 @@ async function connectPostgres() {
     console.error('[PG] erro de conexão (listen):', err.message);
   });
 
+  listenConnected = false;
   pgClient.on('end', () => {
     console.warn('[PG] conexão listen fechada — reconectando em 5s...');
+    listenConnected = false;
     pgClient = null;
     setTimeout(connectPostgres, 5000);
   });
@@ -359,6 +390,7 @@ async function connectPostgres() {
   await pgClient.connect();
   await pgClient.query(`LISTEN scheduled_jobs_notify`);
   await pgClient.query(`LISTEN deal_due_plan`);
+  listenConnected = true;
   console.log('[PG] Conectado e escutando canais: scheduled_jobs_notify, deal_due_plan');
 }
 

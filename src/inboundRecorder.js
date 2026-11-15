@@ -26,8 +26,44 @@ function formReplyBody(responseJson) {
   return lines.length ? lines.join('\n') : 'Formulário respondido';
 }
 
+// Resposta citada (context.id) + id do botão/item escolhido — mesma regra do Base44 (messagePayload.ts)
+function inboundExtras(msg) {
+  const out = {};
+  const contextId = msg.context?.id || null;
+  const t = msg.type || 'text';
+  const reply = msg.interactive?.button_reply || msg.interactive?.list_reply || null;
+  if (t === 'interactive' && msg.interactive?.nfm_reply) {
+    let data = {};
+    try { data = typeof msg.interactive.nfm_reply.response_json === 'string' ? JSON.parse(msg.interactive.nfm_reply.response_json || '{}') : (msg.interactive.nfm_reply.response_json || {}); } catch { data = {}; }
+    const skip = ['flow_token', 'flow_id', 'screen', 'screen_id'];
+    const answers = Object.entries(data || {})
+      .filter(([k, v]) => !skip.includes(k) && v !== null && v !== undefined && typeof v !== 'object')
+      .map(([k, v]) => ({
+        key: k,
+        label: String(k).replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase()),
+        value: typeof v === 'boolean' ? (v ? 'Sim' : 'Não') : String(v),
+      }))
+      .filter((a) => a.value.trim() !== '');
+    out.payload = { kind: 'form_reply', answers };
+  } else if (reply) {
+    out.payload = {
+      kind: 'reply',
+      reply: {
+        to_message_id: contextId,
+        button_id: msg.interactive?.button_reply?.id || null,
+        item_id: msg.interactive?.list_reply?.id || null,
+        reply_type: msg.interactive?.type || '',
+      },
+    };
+  } else if (t === 'button') {
+    out.payload = { kind: 'reply', reply: { to_message_id: contextId, button_id: msg.button?.payload || null, item_id: null, reply_type: 'button' } };
+  }
+  if (contextId) out.reply_context = { message_id: contextId };
+  return out;
+}
+
 // Mesmo formato que o Base44 grava (corpo + campos de mídia)
-function inboundFields(msg) {
+function baseFields(msg) {
   const t = msg.type || 'text';
   const m = msg[t] || {};
   const media = (key) => ({ [key]: m.id || '', mime_type: m.mime_type || '' });
@@ -45,6 +81,13 @@ function inboundFields(msg) {
     case 'reaction': case 'contacts': return null;
     default: return { tipo: t, body: `[${t}]` };
   }
+}
+
+// Corpo + mídia + payload/resposta citada (o painel usa o payload para montar o balão)
+function inboundFields(msg) {
+  const base = baseFields(msg);
+  if (!base) return null;
+  return { ...base, ...inboundExtras(msg) };
 }
 
 const CONTACT_SQL = `select id, company_id, connection_id from crm_contacts where telefone = $1 and connection_id = $2 order by created_at limit 1`;
@@ -92,10 +135,11 @@ async function recordInbound(pool, ev) {
   const at = new Date(parseInt(msg.timestamp) * 1000).toISOString();
   const mediaId = fields.audio_media_id || fields.image_media_id || fields.video_media_id || fields.document_media_id || null;
   const { rows: ins } = await pool.query(
-    `insert into crm_messages (id, company_id, contact_id, connection_id, direction, body, status, tipo, whatsapp_message_id, media_id, file_name, mime_type, sent_at, created_at, is_ai_generated)
-     select $1, $2, $3, $4, 'inbound', $5, 'received', $6, $7, $8, $9, $10, $11, now(), false
+    `insert into crm_messages (id, company_id, contact_id, connection_id, direction, body, status, tipo, whatsapp_message_id, media_id, file_name, mime_type, payload, reply_context, sent_at, created_at, is_ai_generated)
+     select $1, $2, $3, $4, 'inbound', $5, 'received', $6, $7, $8, $9, $10, $12::jsonb, $13::jsonb, $11, now(), false
      where not exists (select 1 from crm_messages where whatsapp_message_id = $7) returning id`,
-    [`wa_${msg.id}`, contact.company_id, contact.id, contact.connection_id, fields.body, fields.tipo, msg.id, mediaId, fields.file_name || null, fields.mime_type || null, at]
+    [`wa_${msg.id}`, contact.company_id, contact.id, contact.connection_id, fields.body, fields.tipo, msg.id, mediaId, fields.file_name || null, fields.mime_type || null, at,
+      fields.payload ? JSON.stringify(fields.payload) : null, fields.reply_context ? JSON.stringify(fields.reply_context) : null]
   );
   if (!ins.length) return null; // já gravada (reenvio da Meta)
 

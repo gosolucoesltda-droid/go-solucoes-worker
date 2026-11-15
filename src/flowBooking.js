@@ -115,12 +115,14 @@ async function bookingApi(body, timeout = 4500) {
   return data;
 }
 
+// skip_resume: cria o agendamento mas não avança o fluxo —
+// a saída só acontece quando a resposta (nfm_reply) volta para o fluxo.
 async function submitAnswers(link, blockId, { date, time, note }) {
   const res = await fetch(`${APP_URL}/functions/formPageApi`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      action: 'submit', token: link.token,
+      action: 'submit', token: link.token, skip_resume: true,
       answers: { [blockId]: { date, time, note: note || '', confirmed: true } },
     }),
     signal: AbortSignal.timeout(9000),
@@ -381,11 +383,17 @@ async function handleBookingFlow(req, res, url, pool) {
       if (!submitted.ok) {
         const reason = String(submitted.error || '');
         console.warn(`[FLOW-BOOKING] confirmação recusada token=${mask(token)} motivo=${reason}`);
-        if (reason === 'no_slot' || reason === 'unavailable') {
+        if (reason === 'no_slot') {
           const slots = await slotsFor(link, date, ctx);
           return reply({
             screen: 'HORARIO',
             data: horarioData(link, date, slots, 'Esse horário acabou de ser reservado, escolha outro.'),
+          });
+        }
+        if (reason === 'unavailable') {
+          return reply({
+            screen: 'DADOS',
+            data: dadosData(link, { date, time, nome }, 'Não conseguimos confirmar agora. Tente novamente em instantes.'),
           });
         }
         if (reason === 'used') {
