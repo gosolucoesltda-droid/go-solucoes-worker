@@ -211,6 +211,37 @@ function parseFlowToken(token) {
 // Flow de agendamento (endpoint): o flow_token é o mesmo token do form_links.
 const isFormLinkToken = (token) => /^[0-9a-f]{48}$/.test(String(token || ''));
 
+// O nome do Flow precisa ser único na conta do WhatsApp: cada nova versão do mesmo
+// formulário entra como "Nome v2", "Nome v3"… (o bloco continua com o nome amigável).
+async function uniqueFlowName(creds, base) {
+  const nome = String(base || 'Formulário').trim() || 'Formulário';
+  const lista = await listMetaFlows(creds).catch(() => null);
+  // Sem a lista (falha momentânea da Meta) o sufixo do horário já garante um nome livre
+  if (!lista) return `${nome} ${Date.now().toString().slice(-6)}`;
+  const usados = new Set((lista.data || []).map((f) => String(f.name || '').toLowerCase()));
+  if (!usados.has(nome.toLowerCase())) return nome;
+  let n = 2;
+  while (usados.has(`${nome} v${n}`.toLowerCase())) n += 1;
+  return `${nome} v${n}`;
+}
+
+// Nome repetido: a lista de Flows da Meta pode vir atrasada (um Flow criado segundos
+// antes ainda não aparece). Em vez de devolver o erro ao cliente, cria de novo com
+// outro sufixo — o nome é interno, o bloco continua com o nome amigável.
+const NAME_TAKEN = /unique|único|unico|already (?:exists|used)|já existe|ja existe/i;
+
+async function createWithUniqueName(creds, payload) {
+  const name = await uniqueFlowName(creds, payload.name);
+  try {
+    return await createFlow(creds, { ...payload, name });
+  } catch (e) {
+    if (!NAME_TAKEN.test(String(e.message || ''))) throw e;
+    const livre = `${name} ${Date.now().toString().slice(-5)}`;
+    console.warn(`[FLOW API] nome "${name}" já usado na Meta — criando como "${livre}"`);
+    return createFlow(creds, { ...payload, name: livre });
+  }
+}
+
 // ── Credenciais da conexão (Supabase; Base44 como reserva) ──
 async function credsFor(pool, companyId, connectionId, poolSetter) {
   if (poolSetter) poolSetter(pool);
@@ -370,9 +401,12 @@ async function notifyContact(pool, contact, text) {
  * os campos mapeados do contato. O GO CRM confere se o horário ainda está livre;
  * se não estiver, o contato é avisado no chat para escolher outro horário.
  */
-async function handleBookingFlowReply(ev, pool, contact, msg) {
+async function handleBookingFlowReply(ev, pool, contact, msg, tokenParam) {
   const nfm = msg.nfm || {};
-  const token = String(nfm.flow_token || '');
+  let response = {};
+  try { response = JSON.parse(nfm.response_json || '{}') || {}; } catch { response = {}; }
+  // O token do link pode voltar dentro da resposta do Flow (nfm_reply.flow_token vem vazio)
+  const token = String(tokenParam || nfm.flow_token || response.flow_token || '');
   const { rows } = await pool.query(`select * from form_links where token = $1 limit 1`, [token]);
   const link = rows[0];
   if (!link) {
@@ -390,8 +424,6 @@ async function handleBookingFlowReply(ev, pool, contact, msg) {
   );
   if (!ins[0]) { console.log(`[FLOW] id=${ev.id} resposta repetida (wamid ${msg.raw.id}) — ignorada`); return true; }
 
-  let response = {};
-  try { response = JSON.parse(nfm.response_json || '{}') || {}; } catch { response = {}; }
   const blocks = (link.form_snapshot?.screens || []).flatMap((s) => s.blocks || []);
   const block = blocks.find((b) => b.kind === 'agendamento');
   const date = String(response.data_agendamento || response.date || '');
@@ -463,20 +495,21 @@ async function handleFlowReply(ev, pool, contact, msg, { tryFast, claim }) {
   const nfm = msg.nfm;
   if (!nfm) return false;
   const phone = msg.from;
-  const parsed = parseFlowToken(nfm.flow_token);
+  // O token pode voltar no próprio nfm_reply ou dentro da resposta do Flow
+  let response = {};
+  try { response = JSON.parse(nfm.response_json || '{}') || {}; } catch { response = {}; }
+  const token = String(nfm.flow_token || response.flow_token || '');
+  const parsed = parseFlowToken(token);
   if (!parsed) {
     // Formato novo (Flow de agendamento): token do form_links.
-    if (isFormLinkToken(nfm.flow_token)) return await handleBookingFlowReply(ev, pool, contact, msg);
-    console.warn(`[FLOW] id=${ev.id} flow_token desconhecido: ${nfm.flow_token}`);
+    if (isFormLinkToken(token)) return await handleBookingFlowReply(ev, pool, contact, msg, token);
+    console.warn(`[FLOW] id=${ev.id} flow_token desconhecido`);
     return true;
   }
   if (parsed.connectionId !== contact.connection_id || parsed.phone !== String(contact.telefone)) {
     console.warn(`[FLOW] id=${ev.id} token não confere com contato/conexão (${parsed.connectionId}/${parsed.phone})`);
     return true;
   }
-  let response = {};
-  try { response = JSON.parse(nfm.response_json || '{}') || {}; } catch { response = {}; }
-
   const { rows } = await pool.query(
     `select e.id, e.current_node_id, e.context, f.base44_id, f.name, f.trigger_type, f.nodes from crm_flow_executions e
      join flows f on f.base44_id = e.flow_id and f.connection_id = e.connection_id
@@ -495,7 +528,7 @@ async function handleFlowReply(ev, pool, contact, msg, { tryFast, claim }) {
        execution_id, wamid, screen, response_json, status)
      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13)
      on conflict (wamid) do nothing returning id`,
-    [newId(), contact.company_id, contact.connection_id, wc.form_id || null, wc.meta_flow_id || null, nfm.flow_token,
+    [newId(), contact.company_id, contact.connection_id, wc.form_id || null, wc.meta_flow_id || null, token,
       contact.id, phone, ex?.id || null, msg.raw.id, response.screen || wc.screen || null, JSON.stringify(response),
       ex ? 'received' : 'late']
   );
@@ -523,7 +556,7 @@ async function handleFlowReply(ev, pool, contact, msg, { tryFast, claim }) {
     if (erro) collected['form.erro'] = erro;
     Object.assign(ctx, {
       last_reply: 'formulário respondido', ultima_resposta: 'formulário respondido', last_message_type: 'flow_reply',
-      whatsapp_window_open: true, collected, _form_response: response, _form_token: nfm.flow_token,
+      whatsapp_window_open: true, collected, _form_response: response, _form_token: token,
     });
     const next = formNextTarget(wc, { error: !!erro }) || (erro ? null : nextOf(node));
     for (const k of ['_wait_type', '_wait_config', '_wait_node_id', '_wait_timeout_at', '_ai_responded']) delete ctx[k];
@@ -678,7 +711,7 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
 
       // 1) Criar o Flow já com endpoint_uri · 2) enviar o JSON (asset)
       if (!metaFlowId) {
-        const created = await step('criar', () => createFlow(creds, {
+        const created = await step('criar', () => createWithUniqueName(creds, {
           name: body.name || 'Formulário', categories: body.categories || ['OTHER'], flow_json: flowJson,
           endpoint_uri: endpointUri || undefined,
         }));
@@ -758,7 +791,7 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
         validation_errors: details.validation_errors || [], previous_meta_flow_id: anterior,
       }));
       return send(200, {
-        ok: true, form_id: id, meta_flow_id: metaFlowId, name: details.name, status: details.status,
+        ok: true, form_id: id, meta_flow_id: metaFlowId, name: body.name || details.name, status: details.status,
         endpoint_uri: details.endpoint_uri || endpointUri || null, draft: !!(metaFlowId && String(details.status || '').toUpperCase() === 'DRAFT'),
         validation_errors: details.validation_errors || [], preview_url: details.preview?.preview_url || null,
         json_version: details.json_version || null, previous_meta_flow_id: anterior || null, trace,
