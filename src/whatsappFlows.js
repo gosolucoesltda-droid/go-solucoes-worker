@@ -339,10 +339,36 @@ async function saveContactFields(pool, contact, response, mapping) {
   return entries;
 }
 
+// Respostas do formulário de agendamento: cria o agendamento no GO CRM
+// (formPageApi confere se o horário ainda está livre e retoma o fluxo).
+async function submitBookingAnswers(link, blockId, answers) {
+  const res = await fetch(`${APP_URL}/functions/formPageApi`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'submit', token: link.token, answers: { [blockId]: answers } }),
+    signal: AbortSignal.timeout(9000),
+  });
+  return (await res.json().catch(() => null)) || { ok: false, error: 'submit_failed' };
+}
+
+// Aviso no chat quando o horário escolhido não está mais livre.
+async function notifyContact(pool, contact, text) {
+  try {
+    const creds = await credsFor(pool, contact.company_id, contact.connection_id);
+    await graph(creds, `${creds.phone_number_id}/messages`, {
+      method: 'POST',
+      body: { messaging_product: 'whatsapp', to: contact.telefone, type: 'text', text: { body: text } },
+    });
+  } catch (e) {
+    console.warn(`[FLOW] aviso ao contato falhou: ${e.message}`);
+  }
+}
+
 /**
- * Resposta do Flow de agendamento (endpoint). A criação do agendamento já aconteceu
- * no endpoint, na confirmação; aqui a mesma formSubmitted é chamada de novo —
- * idempotente pelo token do link e pelo wamid.
+ * Resposta do Flow de agendamento (nfm_reply). A conclusão do formulário NÃO chama
+ * o endpoint: é aqui que o agendamento é criado, com data_agendamento + horario e
+ * os campos mapeados do contato. O GO CRM confere se o horário ainda está livre;
+ * se não estiver, o contato é avisado no chat para escolher outro horário.
  */
 async function handleBookingFlowReply(ev, pool, contact, msg) {
   const nfm = msg.nfm || {};
@@ -366,18 +392,58 @@ async function handleBookingFlowReply(ev, pool, contact, msg) {
 
   let response = {};
   try { response = JSON.parse(nfm.response_json || '{}') || {}; } catch { response = {}; }
-  const block = (link.form_snapshot?.screens || [])
-    .flatMap((s) => s.blocks || [])
-    .find((b) => b.kind === 'agendamento');
-  const date = String(response.date || '');
-  const time = String(response.time || '');
+  const blocks = (link.form_snapshot?.screens || []).flatMap((s) => s.blocks || []);
+  const block = blocks.find((b) => b.kind === 'agendamento');
+  const date = String(response.data_agendamento || response.date || '');
+  const time = String(response.horario || response.time || '');
   if (!block?.id || !date || !time) {
     console.log(`[FLOW] id=${ev.id} resposta sem data/hora — ignorada`);
     return true;
   }
 
-  // Só registra: a retomada já aconteceu quando o formulário foi confirmado.
-  console.log(`[FLOW] id=${ev.id} agendamento ${date} ${time} registrado (retomada feita na confirmação)`);
+  // Respostas do formulário (menos data e horário) + campos mapeados do contato
+  const CONTROL = new Set(['data_agendamento', 'horario', 'date', 'time']);
+  const fields = {};
+  for (const [key, value] of Object.entries(response)) {
+    if (CONTROL.has(key)) continue;
+    if (Array.isArray(value)) fields[key] = value.map((v) => String(v));
+    else if (['string', 'number', 'boolean'].includes(typeof value)) fields[key] = String(value);
+  }
+  const mapped = {};
+  for (const b of blocks) {
+    if (b?.contactField && b?.name && response[b.name] !== undefined && response[b.name] !== '') {
+      mapped[b.contactField] = String(response[b.name]);
+    }
+  }
+
+  // Cria o agendamento (confere o horário ao vivo e retoma o fluxo)
+  const booking = block.booking || {};
+  const submitted = await submitBookingAnswers(link, block.id, {
+    date,
+    time,
+    note: '',
+    confirmed: true,
+    tipo_id: booking.tipo_id || '',
+    duracao: booking.duracao ? Number(booking.duracao) : null,
+    fields: { ...fields, ...mapped },
+    contact_name: mapped.nome || '',
+    contact_email: mapped.email || '',
+  }).catch((e) => ({ ok: false, error: e.message }));
+
+  if (submitted.ok) {
+    await pool.query(`update whatsapp_flow_responses set status = 'resumed' where wamid = $1`, [msg.raw.id]).catch(() => {});
+    console.log(`[FLOW] id=${ev.id} agendamento criado ${date} ${time} (${submitted.appointment || '-'})`);
+    return true;
+  }
+
+  const reason = String(submitted.error || '');
+  await pool.query(`update whatsapp_flow_responses set status = $2 where wamid = $1`,
+    [msg.raw.id, reason === 'no_slot' ? 'conflict' : 'error']).catch(() => {});
+  console.warn(`[FLOW] id=${ev.id} agendamento recusado ${date} ${time} motivo=${reason}`);
+  // Horário ocupado: o contato é avisado no chat para escolher outro horário
+  if (reason === 'no_slot') {
+    await notifyContact(pool, contact, 'Esse horário acabou de ser reservado. Escolha outro horário por aqui que a gente agenda para você.');
+  }
   return true;
 }
 

@@ -371,8 +371,11 @@ function dadosData(link, { date, time, values, sel }, error) {
   return data;
 }
 
-// ═══ Flow do formulário (CALENDARIO → HORARIOS → CONFIRMACAO → SUCESSO) ═══
+// ═══ Flow do formulário: calendário e horário na MESMA tela do usuário ═══
 // Mesma disponibilidade, mesma chave e mesmo endpoint do modelo antigo.
+// O endpoint só devolve dados: INIT (dias), troca de data (horários) e erro.
+// A conclusão do formulário NÃO passa por aqui — as respostas chegam pelo
+// webhook (nfm_reply) e é ele quem cria o agendamento.
 // O modelo antigo continua atendido: os dois convivem pelo id da tela.
 
 /** Duração quando o bloco não fixa uma (usa a padrão do tipo). */
@@ -407,70 +410,42 @@ async function resolverTipo(link, cfg) {
   };
 }
 
-function confirmacaoData({ date, time, nome, note }, sel, error) {
-  const resumo = [sel?.label || '', sel?.duracao ? duracaoTexto(Number(sel.duracao)) : ''].filter(Boolean).join(' · ');
-  return {
-    date,
-    time,
-    resumo,
-    has_resumo: !!resumo,
-    summary: `${longLabel(date)}, às ${time}`,
-    who: nome ? `Agendando como ${nome}` : 'Confirme os dados abaixo',
-    // A observação digitada volta se a confirmação falhar
-    note_init: note || '',
-    has_error: !!error,
-    error: error || '',
-  };
-}
-
-/** Todos os blocos do formulário (para achar os campos mapeados do contato). */
-function allBlocks(link) {
-  return (link?.form_snapshot?.screens || []).flatMap((s) => s.blocks || []);
-}
-
-/** Opções do Dropdown de horário (uma única quando o dia não tem vaga). */
+/** Opções do Dropdown de horário: nenhuma quando o dia não tem vaga. */
 function slotOptions(slots) {
-  if (!slots || !slots.length) return [{ id: 'sem_horario', title: 'Sem horários neste dia' }];
-  return slots.map((t) => ({ id: String(t), title: String(t) }));
+  return (slots || []).map((t) => ({ id: String(t), title: String(t) }));
 }
 
-/** Dados que a tela do calendário recebe: dias sem vaga e horários do dia escolhido. */
-function bookingScreenData(days, slots) {
+/**
+ * Dados da tela do calendário — TODOS os campos do data model:
+ * dias livres/bloqueados, horários do dia escolhido e o estado do Dropdown.
+ * Sem vaga, a mensagem vai no próprio campo (horario_erro), nunca como opção falsa.
+ */
+function bookingScreenData(days, slots, erro = '') {
   const list = days || [];
   const abertos = list.filter((d) => (d.slots || []).length);
+  const horarios = slotOptions(slots);
   return {
     data_min: brtToday(),
     data_max: (abertos.length ? abertos[abertos.length - 1].date : list[list.length - 1]?.date) || brtToday(),
     dias_indisponiveis: list.filter((d) => !(d.slots || []).length).map((d) => d.date),
-    horarios: slotOptions(slots),
-  };
-}
-
-/** Tela terminal exigida pela Meta para encerrar o Flow. */
-function successData(message, token) {
-  return {
-    screen: 'SUCCESS',
-    data: {
-      confirmacao: message,
-      // Conclui o Flow e faz a Meta enviar o nfm_reply com este flow_token
-      extension_message_response: { params: { flow_token: token } },
-    },
+    horarios,
+    horario_ativo: horarios.length > 0,
+    horario_erro: erro || '',
   };
 }
 
 /**
  * Flow gerado pelo formulário: calendário e horário NA MESMA TELA do usuário.
- * - INIT/abertura e voltar: dias disponíveis para o calendário
+ * - INIT/abertura e voltar: dias disponíveis (horário desativado, sem opções)
  * - troca de data (on-select-action): horários livres do dia, na mesma tela
- * - complete: cria o agendamento com data, horário e as respostas do formulário
+ * - complete: NÃO cria nada aqui — as respostas chegam pelo webhook (nfm_reply)
  */
-async function formFlowStep({ action, screen, data, link, block, cfg, ctx, t0 }) {
+async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
   const tipo = await resolverTipo(link, cfg);
   const sel = { tipo: tipo?.id || '', duracao: duracaoPadrao(tipo, cfg), label: tipo?.nome || '' };
   const date = String(data.data_agendamento || data.date || data.date_cal || data.date_list || '');
-  const time = String(data.horario || data.time || '');
 
-  // ── Abertura (INIT) e voltar: dias disponíveis ──
+  // ── Abertura (INIT) e voltar: dias disponíveis, horário ainda desativado ──
   if (action === 'init' || action === 'back') {
     const days = await availabilityFor(link, ctx, sel);
     record('DATA', 'live', Date.now() - t0, ctx.meta);
@@ -483,48 +458,15 @@ async function formFlowStep({ action, screen, data, link, block, cfg, ctx, t0 })
     const slots = date ? await slotsFor(link, date, ctx, sel) : [];
     record('HORARIO', 'live', Date.now() - t0, ctx.meta);
     console.log(`[FLOW-BOOKING] data=${date || '-'} horários=${slots.length} token=${mask(link.token)} ${Date.now() - t0}ms`);
-    return { screen, data: bookingScreenData(days, slots) };
+    // Dia sem vaga: a mensagem vai no próprio campo de horário (sem opção falsa)
+    const erro = date && !slots.length ? 'Sem horários neste dia' : '';
+    return { screen, data: bookingScreenData(days, slots, erro) };
   }
 
-  // ── Conclusão do formulário: cria o agendamento ──
+  // ── Conclusão: o agendamento é criado pelo webhook, não pelo endpoint ──
   if (action === 'complete') {
-    if (!date || !time || time === 'sem_horario') {
-      return successData('Escolha o dia e o horário para agendar.', link.token);
-    }
-    // Respostas do formulário (menos data e horário) + campos mapeados do contato
-    const CONTROL = new Set(['data_agendamento', 'horario', 'date', 'time', 'note', 'date_cal', 'date_list']);
-    const answers = {};
-    for (const [key, value] of Object.entries(data || {})) {
-      if (CONTROL.has(key)) continue;
-      if (Array.isArray(value)) answers[key] = value.map((v) => String(v));
-      else if (['string', 'number', 'boolean'].includes(typeof value)) answers[key] = String(value);
-    }
-    const mapped = {};
-    for (const b of allBlocks(link)) {
-      const value = b?.contactField && b?.name ? data[b.name] : null;
-      if (value !== null && value !== undefined && value !== '') mapped[b.contactField] = String(value);
-    }
-
-    const submitted = await submitAnswers(link, block.id, {
-      date, time, note: '', tipoId: sel.tipo, duracao: sel.duracao,
-      fields: { ...answers, ...mapped },
-      contactName: mapped.nome || '', contactEmail: mapped.email || '',
-    });
-    record('DADOS', 'live', Date.now() - t0, { ...ctx.meta, pool: ctx.meta?.pool });
-
-    if (!submitted.ok) {
-      const reason = String(submitted.error || '');
-      console.warn(`[FLOW-BOOKING] conclusão recusada token=${mask(link.token)} motivo=${reason}`);
-      const msg = reason === 'no_slot'
-        ? 'Esse horário acabou de ser reservado. Envie uma nova mensagem para escolher outro.'
-        : reason === 'used'
-          ? 'Este agendamento já foi concluído.'
-          : 'Não conseguimos confirmar agora. Tente novamente em instantes.';
-      return successData(msg, link.token);
-    }
-
-    console.log(`[FLOW-BOOKING] agendamento confirmado token=${mask(link.token)} ${date} ${time} ${Date.now() - t0}ms`);
-    return successData(`Pronto! ${longLabel(date)}, às ${time}.`, link.token);
+    console.log(`[FLOW-BOOKING] complete token=${mask(link.token)} — criação pelo webhook`);
+    return { screen, data: bookingScreenData([], []) };
   }
 
   // Tela sem calendário: nada a carregar
@@ -568,9 +510,11 @@ async function handleBookingFlow(req, res, url, pool) {
 
   try {
     if (!pool) throw new Error('banco indisponível');
-    // Falha que encerra o Flow: o modelo antigo continua na tela DATA;
-    // o Flow gerado pelo formulário encerra na tela terminal SUCCESS.
-    const failScreen = (message) => (LEGACY_SCREENS.has(screen) ? errorScreen(message) : successData(message, token));
+    // Falha: o modelo antigo continua na tela DATA; o Flow gerado pelo formulário
+    // mostra a mensagem no próprio campo de horário, na mesma tela.
+    const failScreen = (message) => (LEGACY_SCREENS.has(screen)
+      ? errorScreen(message)
+      : { screen, data: bookingScreenData([], [], message) });
     const link = await getLink(pool, token);
     if (!link) {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} não encontrado`);
@@ -791,7 +735,9 @@ async function handleBookingFlow(req, res, url, pool) {
     return reply(errorScreen(MSG_ERRO));
   } catch (e) {
     console.error(`[FLOW-BOOKING] erro token=${mask(token)} action=${incoming.action || '-'} screen=${screen || '-'}:`, e.message);
-    return reply(LEGACY_SCREENS.has(screen) ? errorScreen(MSG_ERRO) : successData(MSG_ERRO, token));
+    return reply(LEGACY_SCREENS.has(screen)
+      ? errorScreen(MSG_ERRO)
+      : { screen, data: bookingScreenData([], [], MSG_ERRO) });
   }
 }
 
