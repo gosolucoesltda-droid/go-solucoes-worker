@@ -440,16 +440,53 @@ function bookingScreenData(days, slots, erro = '') {
  * - troca de data (on-select-action): horários livres do dia, na mesma tela
  * - complete: NÃO cria nada aqui — as respostas chegam pelo webhook (nfm_reply)
  */
+/** Id da tela na posição i (TELA_A, TELA_B…) — igual ao gerado pelo formulário. */
+const letterFor = (i) => {
+  let n = i + 1;
+  let out = '';
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    out = String.fromCharCode(65 + r) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+};
+
 async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
   const tipo = await resolverTipo(link, cfg);
   const sel = { tipo: tipo?.id || '', duracao: duracaoPadrao(tipo, cfg), label: tipo?.nome || '' };
   const date = String(data.data_agendamento || data.date || data.date_cal || data.date_list || '');
 
+  // Telas do formulário na ordem do editor: o calendário pode estar em qualquer uma.
+  const screens = link.form_snapshot?.screens || [];
+  const ids = screens.map((_, i) => `TELA_${letterFor(i)}`);
+  const calIdx = screens.findIndex((s) => (s.blocks || []).some((b) => b.kind === 'agendamento'));
+  const calScreen = ids[calIdx] || null;
+  const onCalendar = !calScreen || screen === calScreen;
+  // Respostas das telas anteriores (o data model do calendário as declara)
+  const anteriores = new Set();
+  screens.slice(0, Math.max(0, calIdx))
+    .forEach((s) => (s.blocks || []).forEach((b) => { if (b.name) anteriores.add(b.name); }));
+  const respostas = {};
+  for (const k of anteriores) if (data[k] !== undefined) respostas[k] = data[k];
+
+  // ── Tela anterior ao calendário: devolve a tela do calendário já pronta ──
+  // O botão dessa tela usa data_exchange; a resposta traz os dias disponíveis,
+  // os horários (vazios até escolher o dia) e as respostas já preenchidas.
+  if (!onCalendar) {
+    if (action === 'init' || action === 'back') return { screen, data: {} };
+    const alvo = ids[ids.indexOf(screen) + 1] || calScreen || screen;
+    const days = await availabilityFor(link, ctx, sel);
+    record('DATA', 'live', Date.now() - t0, ctx.meta);
+    console.log(`[FLOW-BOOKING] ${screen} → ${alvo} dias=${(days || []).length} token=${mask(link.token)} ${Date.now() - t0}ms`);
+    return { screen: alvo, data: { ...respostas, ...bookingScreenData(days, []) } };
+  }
+
   // ── Abertura (INIT) e voltar: dias disponíveis, horário ainda desativado ──
   if (action === 'init' || action === 'back') {
     const days = await availabilityFor(link, ctx, sel);
     record('DATA', 'live', Date.now() - t0, ctx.meta);
-    return { screen, data: bookingScreenData(days, []) };
+    return { screen, data: { ...respostas, ...bookingScreenData(days, []) } };
   }
 
   // ── Troca de data: horários livres do dia, na mesma tela ──
@@ -460,7 +497,7 @@ async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
     console.log(`[FLOW-BOOKING] data=${date || '-'} horários=${slots.length} token=${mask(link.token)} ${Date.now() - t0}ms`);
     // Dia sem vaga: a mensagem vai no próprio campo de horário (sem opção falsa)
     const erro = date && !slots.length ? 'Sem horários neste dia' : '';
-    return { screen, data: bookingScreenData(days, slots, erro) };
+    return { screen, data: { ...respostas, ...bookingScreenData(days, slots, erro) } };
   }
 
   // ── Conclusão: o agendamento é criado pelo webhook, não pelo endpoint ──

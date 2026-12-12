@@ -341,11 +341,11 @@ async function saveContactFields(pool, contact, response, mapping) {
 
 // Respostas do formulário de agendamento: cria o agendamento no GO CRM
 // (formPageApi confere se o horário ainda está livre e retoma o fluxo).
-async function submitBookingAnswers(link, blockId, answers) {
+async function submitBookingAnswers(link, answers) {
   const res = await fetch(`${APP_URL}/functions/formPageApi`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'submit', token: link.token, answers: { [blockId]: answers } }),
+    body: JSON.stringify({ action: 'submit', token: link.token, answers }),
     signal: AbortSignal.timeout(9000),
   });
   return (await res.json().catch(() => null)) || { ok: false, error: 'submit_failed' };
@@ -416,9 +416,18 @@ async function handleBookingFlowReply(ev, pool, contact, msg) {
     }
   }
 
+  // Respostas de TODOS os campos do formulário (o link valida os obrigatórios)
+  const answers = {};
+  for (const b of blocks) {
+    if (!b?.id || !b?.name || b.kind === 'agendamento') continue;
+    const v = response[b.name];
+    if (v === undefined || v === null || v === '') continue;
+    answers[b.id] = v;
+  }
+
   // Cria o agendamento (confere o horário ao vivo e retoma o fluxo)
   const booking = block.booking || {};
-  const submitted = await submitBookingAnswers(link, block.id, {
+  answers[block.id] = {
     date,
     time,
     note: '',
@@ -428,7 +437,9 @@ async function handleBookingFlowReply(ev, pool, contact, msg) {
     fields: { ...fields, ...mapped },
     contact_name: mapped.nome || '',
     contact_email: mapped.email || '',
-  }).catch((e) => ({ ok: false, error: e.message }));
+  };
+  const submitted = await submitBookingAnswers(link, answers)
+    .catch((e) => ({ ok: false, error: e.message }));
 
   if (submitted.ok) {
     await pool.query(`update whatsapp_flow_responses set status = 'resumed' where wamid = $1`, [msg.raw.id]).catch(() => {});
@@ -693,6 +704,23 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
         meta_flow_id: metaFlowId, status: details?.status || null, endpoint_uri: details?.endpoint_uri || null,
         health: details?.health_status?.can_send_message || null, validation_errors: (details?.validation_errors || []).length,
       });
+      // A Meta devolve o motivo exato da recusa: ele volta para o editor, no bloco afetado.
+      const errosMeta = details?.validation_errors || [];
+      if (errosMeta.length) {
+        mark('validar', { bloqueio: 'validation_errors', erros: errosMeta.length });
+        await step('salvar', () => saveForm(pool, {
+          id: formId, ...base, meta_flow_id: metaFlowId,
+          name: body.name || details.name || existing?.name || 'Formulário',
+          categories: body.categories || details.categories || ['OTHER'], status: 'draft',
+          screens: body.screens || existing?.screens || null, flow_json: flowJson || existing?.flow_json || null,
+          validation_errors: errosMeta, previous_meta_flow_id: anterior,
+        }));
+        return send(200, {
+          ok: false, stage: 'validar', form_id: formId, meta_flow_id: metaFlowId,
+          validation_errors: errosMeta, trace,
+          error: 'A Meta apontou erros no formulário — corrija antes de publicar.',
+        });
+      }
       withEndpoint = withEndpoint || needsEndpoint(details) || !!details?.endpoint_uri;
       if (withEndpoint && !details?.endpoint_uri) {
         if (!endpointBaseUrl) return send(200, { ok: false, stage: 'configurar endpoint', error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)', trace });
@@ -715,7 +743,11 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
       // 4) Conferir: endpoint preenchido e health_status sem erro
       if (withEndpoint) {
         const blockers = endpointBlockers(details);
-        if (blockers.length) return send(200, { ok: false, stage: 'configurar endpoint', endpoint_uri: details?.endpoint_uri || endpointUri, error: blockers.join(' '), trace, http_status: 400 });
+        if (blockers.length) return send(200, {
+          ok: false, stage: 'configurar endpoint', endpoint_uri: details?.endpoint_uri || endpointUri,
+          meta_flow_id: metaFlowId, validation_errors: details?.validation_errors || [],
+          error: blockers.join(' '), trace, http_status: 400,
+        });
       }
       const id = await step('salvar', () => saveForm(pool, {
         id: formId, ...base, base44_flow_id: body.base44_flow_id || existing?.base44_flow_id || null,
@@ -790,7 +822,11 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
       }
       if (precisa) {
         const blockers = endpointBlockers(details);
-        if (blockers.length) return send(200, { ok: false, stage: 'configurar endpoint', endpoint_uri: endpointUsado, error: blockers.join(' '), trace, http_status: 400 });
+        if (blockers.length) return send(200, {
+          ok: false, stage: 'configurar endpoint', endpoint_uri: endpointUsado,
+          meta_flow_id: metaFlowId, validation_errors: details?.validation_errors || [],
+          error: blockers.join(' '), trace, http_status: 400,
+        });
       }
 
       // Só publica sem erros de validação

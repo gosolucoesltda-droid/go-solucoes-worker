@@ -3,7 +3,7 @@
 // com EXPECTED_WORKER_BUILD (src/components/flow/workerVersion.js) e avisa quando
 // o deploy do Railway está atrasado em relação ao app.
 // Ao publicar uma mudança no worker, atualize BUILD aqui E no app.
-const BUILD = '2026-12-12-calendar-inline-2';
+const BUILD = '2026-12-12-calendar-inline-3';
 const BUILT_AT = '2026-12-12';
 const FEATURES = [
   'flows', 'booking_setup', 'booking_endpoint', 'booking_metrics', 'booking_guarantee',
