@@ -423,120 +423,112 @@ function confirmacaoData({ date, time, nome, note }, sel, error) {
   };
 }
 
-/** Uma requisição do Flow do formulário → tela e dados da resposta. */
+/** Todos os blocos do formulário (para achar os campos mapeados do contato). */
+function allBlocks(link) {
+  return (link?.form_snapshot?.screens || []).flatMap((s) => s.blocks || []);
+}
+
+/** Opções do Dropdown de horário (uma única quando o dia não tem vaga). */
+function slotOptions(slots) {
+  if (!slots || !slots.length) return [{ id: 'sem_horario', title: 'Sem horários neste dia' }];
+  return slots.map((t) => ({ id: String(t), title: String(t) }));
+}
+
+/** Dados que a tela do calendário recebe: dias sem vaga e horários do dia escolhido. */
+function bookingScreenData(days, slots) {
+  const list = days || [];
+  const abertos = list.filter((d) => (d.slots || []).length);
+  return {
+    data_min: brtToday(),
+    data_max: (abertos.length ? abertos[abertos.length - 1].date : list[list.length - 1]?.date) || brtToday(),
+    dias_indisponiveis: list.filter((d) => !(d.slots || []).length).map((d) => d.date),
+    horarios: slotOptions(slots),
+  };
+}
+
+/** Tela terminal exigida pela Meta para encerrar o Flow. */
+function successData(message, token) {
+  return {
+    screen: 'SUCCESS',
+    data: {
+      confirmacao: message,
+      // Conclui o Flow e faz a Meta enviar o nfm_reply com este flow_token
+      extension_message_response: { params: { flow_token: token } },
+    },
+  };
+}
+
+/**
+ * Flow gerado pelo formulário: calendário e horário NA MESMA TELA do usuário.
+ * - INIT/abertura e voltar: dias disponíveis para o calendário
+ * - troca de data (on-select-action): horários livres do dia, na mesma tela
+ * - complete: cria o agendamento com data, horário e as respostas do formulário
+ */
 async function formFlowStep({ action, screen, data, link, block, cfg, ctx, t0 }) {
   const tipo = await resolverTipo(link, cfg);
   const sel = { tipo: tipo?.id || '', duracao: duracaoPadrao(tipo, cfg), label: tipo?.nome || '' };
-  const contact = link?.form_snapshot?.contact || {};
-  const nome = String(data.contact_name || contact.nome || '');
-  const email = String(data.contact_email || contact.email || '');
-  const carry = { contact_name: nome, contact_email: email, tipo: sel.tipo, duracao: sel.duracao, tipo_label: sel.label };
+  const date = String(data.data_agendamento || data.date || data.date_cal || data.date_list || '');
+  const time = String(data.horario || data.time || '');
 
-  // Respostas das telas do formulário que vêm ANTES do calendário (nome, e-mail…).
-  // O endpoint não guarda estado: elas viajam no payload e voltam em cada resposta,
-  // declaradas em `data` das telas do agendamento.
-  const CONTROL = new Set(['date_cal', 'date_list', 'date', 'time', 'note', 'from_screen']);
-  const carried = {};
-  for (const [key, value] of Object.entries(data || {})) {
-    if (CONTROL.has(key)) continue;
-    if (Array.isArray(value)) carried[key] = value.map((v) => String(v));
-    else if (['string', 'number', 'boolean'].includes(typeof value)) carried[key] = String(value);
-  }
-
-  const calendario = async (error) => {
+  // ── Abertura (INIT) e voltar: dias disponíveis ──
+  if (action === 'init' || action === 'back') {
     const days = await availabilityFor(link, ctx, sel);
-    return { screen: 'CALENDARIO', data: { ...carry, ...carried, ...dataScreenData(link, days, error || '', sel) } };
-  };
-  const horarios = async (date, error) => {
-    const slots = await slotsFor(link, date, ctx, sel);
+    record('DATA', 'live', Date.now() - t0, ctx.meta);
+    return { screen, data: bookingScreenData(days, []) };
+  }
+
+  // ── Troca de data: horários livres do dia, na mesma tela ──
+  if (action === 'data_exchange') {
+    const days = await availabilityFor(link, ctx, sel);
+    const slots = date ? await slotsFor(link, date, ctx, sel) : [];
     record('HORARIO', 'live', Date.now() - t0, ctx.meta);
-    return { screen: 'HORARIOS', data: { ...carry, ...carried, ...horarioData(link, date, slots, error || '', sel) } };
-  };
-
-  // ── Abertura do formulário ──
-  if (action === 'init') {
-    if (screen === 'CALENDARIO') return calendario('');
-    // Ao voltar para os horários, a lista é recalculada
-    if (screen === 'HORARIOS' && data.date) return horarios(String(data.date), '');
-    // Tela comum do formulário: não há dado a carregar
-    return { screen, data: {} };
+    console.log(`[FLOW-BOOKING] data=${date || '-'} horários=${slots.length} token=${mask(link.token)} ${Date.now() - t0}ms`);
+    return { screen, data: bookingScreenData(days, slots) };
   }
 
-  // ── Voltar ──
-  if (action === 'back') {
-    if (screen === 'CONFIRMACAO') return horarios(String(data.date || ''), '');
-    return calendario('');
-  }
+  // ── Conclusão do formulário: cria o agendamento ──
+  if (action === 'complete') {
+    if (!date || !time || time === 'sem_horario') {
+      return successData('Escolha o dia e o horário para agendar.', link.token);
+    }
+    // Respostas do formulário (menos data e horário) + campos mapeados do contato
+    const CONTROL = new Set(['data_agendamento', 'horario', 'date', 'time', 'note', 'date_cal', 'date_list']);
+    const answers = {};
+    for (const [key, value] of Object.entries(data || {})) {
+      if (CONTROL.has(key)) continue;
+      if (Array.isArray(value)) answers[key] = value.map((v) => String(v));
+      else if (['string', 'number', 'boolean'].includes(typeof value)) answers[key] = String(value);
+    }
+    const mapped = {};
+    for (const b of allBlocks(link)) {
+      const value = b?.contactField && b?.name ? data[b.name] : null;
+      if (value !== null && value !== undefined && value !== '') mapped[b.contactField] = String(value);
+    }
 
-  // ── Tela do formulário → CALENDARIO (botão com data_exchange) ──
-  // A tela do calendário precisa de dados do servidor: o botão da tela anterior
-  // não avança sozinho, ele pede a tela montada. As respostas dessa tela chegam
-  // no payload e seguem viagem dentro de `carried`.
-  if (!BOOKING_SCREENS.has(screen)) {
-    record('FORMULARIO', 'live', Date.now() - t0, ctx.meta);
-    console.log(`[FLOW-BOOKING] formulário ${screen}→CALENDARIO token=${mask(link.token)} ${Date.now() - t0}ms`);
-    return calendario('');
-  }
-
-  // ── CALENDARIO → HORARIOS ──
-  if (screen === 'CALENDARIO') {
-    const date = String(data.date_list || data.date_cal || '');
-    if (!date) return calendario('Escolha uma data para continuar.');
-    const slots = await slotsFor(link, date, ctx, sel);
-    if (!slots.length) return calendario('Esse dia não tem mais horário livre. Escolha outro.');
-    record('HORARIO', 'live', Date.now() - t0, ctx.meta);
-    console.log(`[FLOW-BOOKING] formulário CALENDARIO→HORARIOS token=${mask(link.token)} date=${date} slots=${slots.length} ${Date.now() - t0}ms`);
-    return { screen: 'HORARIOS', data: { ...carry, ...carried, ...horarioData(link, date, slots, '', sel) } };
-  }
-
-  // ── HORARIOS → CONFIRMACAO ──
-  if (screen === 'HORARIOS') {
-    const date = String(data.date || '');
-    const time = String(data.time || '');
-    const slots = await slotsFor(link, date, ctx, sel);
-    if (!time || !slots.includes(time)) return horarios(date, 'Escolha um horário para continuar.');
-    return { screen: 'CONFIRMACAO', data: { ...carry, ...carried, ...confirmacaoData({ date, time, nome }, sel) } };
-  }
-
-  // ── CONFIRMACAO → agendamento criado ──
-  if (screen === 'CONFIRMACAO') {
-    const date = String(data.date || '');
-    const time = String(data.time || '');
-    const note = String(data.note || '');
-    // Respostas das telas anteriores do formulário + nome/e-mail do contato
-    const fields = { ...carried };
-    if (nome) fields.nome = nome;
-    if (email) fields.email = email;
-    if (note) fields.note = note;
     const submitted = await submitAnswers(link, block.id, {
-      date, time, note, tipoId: sel.tipo, duracao: sel.duracao, fields,
-      contactName: nome, contactEmail: email,
+      date, time, note: '', tipoId: sel.tipo, duracao: sel.duracao,
+      fields: { ...answers, ...mapped },
+      contactName: mapped.nome || '', contactEmail: mapped.email || '',
     });
     record('DADOS', 'live', Date.now() - t0, { ...ctx.meta, pool: ctx.meta?.pool });
 
     if (!submitted.ok) {
       const reason = String(submitted.error || '');
-      console.warn(`[FLOW-BOOKING] confirmação recusada token=${mask(link.token)} motivo=${reason}`);
-      // Horário ocupado: volta para a lista atualizada, sem encerrar o formulário
-      if (reason === 'no_slot') return horarios(date, 'Esse horário acabou de ser reservado. Escolha outro.');
-      const motivo = reason === 'used'
-        ? 'Este agendamento já foi concluído.'
-        : 'Não conseguimos confirmar agora. Tente novamente em instantes.';
-      return { screen: 'CONFIRMACAO', data: { ...carry, ...carried, ...confirmacaoData({ date, time, nome, note }, sel, motivo) } };
+      console.warn(`[FLOW-BOOKING] conclusão recusada token=${mask(link.token)} motivo=${reason}`);
+      const msg = reason === 'no_slot'
+        ? 'Esse horário acabou de ser reservado. Envie uma nova mensagem para escolher outro.'
+        : reason === 'used'
+          ? 'Este agendamento já foi concluído.'
+          : 'Não conseguimos confirmar agora. Tente novamente em instantes.';
+      return successData(msg, link.token);
     }
 
     console.log(`[FLOW-BOOKING] agendamento confirmado token=${mask(link.token)} ${date} ${time} ${Date.now() - t0}ms`);
-    return {
-      screen: 'SUCESSO',
-      data: {
-        confirmacao: `${longLabel(date)}, às ${time}. Enviamos os detalhes aqui no WhatsApp.`,
-        // Conclui o Flow e faz a Meta enviar o nfm_reply com este flow_token
-        extension_message_response: { params: { flow_token: link.token } },
-      },
-    };
+    return successData(`Pronto! ${longLabel(date)}, às ${time}.`, link.token);
   }
 
-  return calendario(MSG_ERRO);
+  // Tela sem calendário: nada a carregar
+  return { screen, data: {} };
 }
 
 // ── rota ──
@@ -576,32 +568,35 @@ async function handleBookingFlow(req, res, url, pool) {
 
   try {
     if (!pool) throw new Error('banco indisponível');
+    // Falha que encerra o Flow: o modelo antigo continua na tela DATA;
+    // o Flow gerado pelo formulário encerra na tela terminal SUCCESS.
+    const failScreen = (message) => (LEGACY_SCREENS.has(screen) ? errorScreen(message) : successData(message, token));
     const link = await getLink(pool, token);
     if (!link) {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} não encontrado`);
-      return reply(errorScreen(MSG_ERRO));
+      return reply(failScreen(MSG_ERRO));
     }
     if (link.status === 'submitted') {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} já respondido`);
-      return reply(errorScreen('Este agendamento já foi concluído.'));
+      return reply(failScreen('Este agendamento já foi concluído.'));
     }
     if (link.expires_at && new Date(link.expires_at).getTime() < Date.now()) {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} expirado`);
-      return reply(errorScreen('Este link expirou. Peça um novo agendamento no WhatsApp.'));
+      return reply(failScreen('Este link expirou. Peça um novo agendamento no WhatsApp.'));
     }
     if (!connectionId) {
       console.warn(`[FLOW-BOOKING] requisição sem conexão na URL (token ${mask(token)})`);
-      return reply(errorScreen(MSG_ERRO));
+      return reply(failScreen(MSG_ERRO));
     }
     if (link.connection_id !== connectionId) {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} não pertence à conexão ${String(connectionId).slice(0, 8)}…`);
-      return reply(errorScreen(MSG_ERRO));
+      return reply(failScreen(MSG_ERRO));
     }
 
     const block = bookingBlockOf(link);
     if (!block?.booking?.slug) {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} sem link de agendamento`);
-      return reply(errorScreen('Este agendamento não está configurado. Fale com a empresa pelo WhatsApp.'));
+      return reply(failScreen('Este agendamento não está configurado. Fale com a empresa pelo WhatsApp.'));
     }
 
     const cfg = block.booking || {};
@@ -796,7 +791,7 @@ async function handleBookingFlow(req, res, url, pool) {
     return reply(errorScreen(MSG_ERRO));
   } catch (e) {
     console.error(`[FLOW-BOOKING] erro token=${mask(token)} action=${incoming.action || '-'} screen=${screen || '-'}:`, e.message);
-    return reply(errorScreen(MSG_ERRO));
+    return reply(LEGACY_SCREENS.has(screen) ? errorScreen(MSG_ERRO) : successData(MSG_ERRO, token));
   }
 }
 
