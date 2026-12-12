@@ -434,6 +434,42 @@ function bookingScreenData(days, slots, erro = '') {
   };
 }
 
+/** Data ISO (2026-12-15) → brasileira (15/12/2026). */
+function brDate(value) {
+  const s = String(value || '').trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  return iso ? `${iso[3]}/${iso[2]}/${iso[1]}` : s;
+}
+
+/**
+ * Tela de resumo: o texto vai PRONTO, com os dados já preenchidos.
+ * O WhatsApp não junta texto fixo com variável na mesma linha, por isso a
+ * composição é feita aqui. A observação só aparece quando foi escrita.
+ */
+function resumoData(data, screens, resumoIdx) {
+  const nome = String(data.nome || '').trim();
+  const email = String(data.email || '').trim();
+  const dia = String(data.data_agendamento || data.date || '');
+  const hora = String(data.horario || data.time || '');
+  const obs = String(data.note || data.observacao || '').trim();
+  const linhas = [];
+  if (nome) linhas.push(`Nome: ${nome}`);
+  if (email) linhas.push(`E-mail: ${email}`);
+  if (dia) linhas.push(`Data: ${brDate(dia)}`);
+  if (hora) linhas.push(`Horário: ${hora}`);
+  if (obs) linhas.push(`Observação: ${obs}`);
+
+  // Campos declarados no data model da tela voltam preenchidos (dia e hora em ISO)
+  const campos = new Set(['data_agendamento', 'horario']);
+  (screens || []).slice(0, resumoIdx).forEach((s) => {
+    (s.blocks || []).forEach((b) => { if (b.name) campos.add(b.name); });
+  });
+  const valores = { nome, email, data_agendamento: dia, horario: hora, note: obs };
+  const out = { resumo: linhas.join('\n') };
+  for (const k of campos) out[k] = valores[k] ?? '';
+  return out;
+}
+
 /**
  * Flow gerado pelo formulário: calendário e horário NA MESMA TELA do usuário.
  * - INIT/abertura e voltar: dias disponíveis (horário desativado, sem opções)
@@ -463,6 +499,15 @@ async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
   const calIdx = screens.findIndex((s) => (s.blocks || []).some((b) => b.kind === 'agendamento'));
   const calScreen = ids[calIdx] || null;
   const onCalendar = !calScreen || screen === calScreen;
+  // Tela de resumo: a que vem depois do calendário (nunca as telas do modelo antigo).
+  const resumoIdx = calIdx + 1;
+  const proxima = ids[resumoIdx] || null;
+  const resumoScreen = proxima && !BOOKING_SCREENS.has(proxima) && !LEGACY_SCREENS.has(proxima) ? proxima : null;
+  // Reabertura/volta na tela de resumo: devolve o texto pronto de novo
+  if (resumoScreen && screen === resumoScreen) {
+    console.log(`[FLOW-BOOKING] resumo ${screen} token=${mask(link.token)}`);
+    return { screen, data: resumoData(data, screens, resumoIdx) };
+  }
   // Respostas das telas anteriores (o data model do calendário as declara)
   const anteriores = new Set();
   screens.slice(0, Math.max(0, calIdx))
@@ -491,6 +536,11 @@ async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
 
   // ── Troca de data: horários livres do dia, na mesma tela ──
   if (action === 'data_exchange') {
+    // Botão "Continuar" do calendário: devolve o resumo já com os dados preenchidos
+    if (data.__resumo && resumoScreen) {
+      console.log(`[FLOW-BOOKING] ${screen} → ${resumoScreen} resumo token=${mask(link.token)}`);
+      return { screen: resumoScreen, data: resumoData(data, screens, resumoIdx) };
+    }
     const days = await availabilityFor(link, ctx, sel);
     const slots = date ? await slotsFor(link, date, ctx, sel) : [];
     record('HORARIO', 'live', Date.now() - t0, ctx.meta);
