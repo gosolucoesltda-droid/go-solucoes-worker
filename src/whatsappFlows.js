@@ -263,32 +263,57 @@ async function sendFlowMessage(creds, to, sub, token) {
 }
 
 // ── Salvamento de formulário no Supabase ──
+// Um formulário = um registro. O registro existente é ATUALIZADO (pelo id do
+// formulário ou pelo meta_flow_id da mesma conexão) em vez de inserir outro:
+// o índice único é (connection_id, meta_flow_id) e a nova versão substitui o
+// Flow no mesmo registro, guardando o anterior em config para descontinuar.
 async function saveForm(pool, f) {
-  const id = f.id || newId();
+  // 1º o registro do próprio formulário (id); 2º o registro que já tem esse Flow.
+  const rowOf = async (column, value) => {
+    if (!value) return null;
+    const { rows } = await pool.query(
+      `select id from whatsapp_flow_forms where connection_id = $1 and ${column} = $2 limit 1`,
+      [f.connection_id, value]
+    );
+    return rows[0] || null;
+  };
+  const existente = (await rowOf('id', f.id)) || (await rowOf('meta_flow_id', f.meta_flow_id));
+  const id = existente?.id || f.id || newId();
   await pool.query(
     `insert into whatsapp_flow_forms (id, company_id, connection_id, phone_number_id, waba_id, base44_flow_id, meta_flow_id, name,
-       categories, status, screens, flow_json, json_version, preview_url, validation_errors, last_error, kind, updated_at)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$14,$15::jsonb,$16,'form',now())
+       categories, status, screens, flow_json, json_version, preview_url, validation_errors, last_error, kind, updated_at, config)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11::jsonb,$12::jsonb,$13,$14,$15::jsonb,$16,'form',now(),$17::jsonb)
      on conflict (id) do update set meta_flow_id = excluded.meta_flow_id, name = excluded.name, categories = excluded.categories,
        status = excluded.status, screens = coalesce(excluded.screens, whatsapp_flow_forms.screens),
        flow_json = coalesce(excluded.flow_json, whatsapp_flow_forms.flow_json), json_version = excluded.json_version,
        preview_url = coalesce(excluded.preview_url, whatsapp_flow_forms.preview_url),
-       validation_errors = excluded.validation_errors, last_error = excluded.last_error, updated_at = now()`,
+       validation_errors = excluded.validation_errors, last_error = excluded.last_error,
+       config = coalesce(excluded.config, whatsapp_flow_forms.config), updated_at = now()`,
     [id, f.company_id, f.connection_id, f.phone_number_id || null, f.waba_id || null, f.base44_flow_id || null, f.meta_flow_id || null,
       f.name, JSON.stringify(f.categories || ['OTHER']), f.status || 'draft', f.screens ? JSON.stringify(f.screens) : null,
       f.flow_json ? JSON.stringify(f.flow_json) : null, f.json_version || null, f.preview_url || null,
-      f.validation_errors ? JSON.stringify(f.validation_errors) : null, f.last_error || null]
+      f.validation_errors ? JSON.stringify(f.validation_errors) : null, f.last_error || null,
+      f.previous_meta_flow_id ? JSON.stringify({ previous_meta_flow_id: f.previous_meta_flow_id }) : null]
   );
   return id;
 }
 
+// O id do formulário manda: se ele veio, é ESSE registro que será atualizado.
+// O meta_flow_id só é usado quando não há id (o mesmo Flow nunca aponta para dois formulários).
 async function findForm(pool, companyId, connectionId, { formId, metaFlowId }) {
-  const { rows } = await pool.query(
-    `select * from whatsapp_flow_forms where company_id = $1 and connection_id = $2
-       and (($3::text is not null and id = $3) or ($4::text is not null and meta_flow_id = $4)) limit 1`,
-    [companyId, connectionId, formId || null, metaFlowId || null]
+  if (formId) {
+    const byId = await pool.query(
+      `select * from whatsapp_flow_forms where company_id = $1 and connection_id = $2 and id = $3 limit 1`,
+      [companyId, connectionId, formId]
+    );
+    if (byId.rows[0]) return byId.rows[0];
+  }
+  if (!metaFlowId) return null;
+  const byMeta = await pool.query(
+    `select * from whatsapp_flow_forms where company_id = $1 and connection_id = $2 and meta_flow_id = $3 limit 1`,
+    [companyId, connectionId, metaFlowId]
   );
-  return rows[0] || null;
+  return byMeta.rows[0] || null;
 }
 
 async function saveContactFields(pool, contact, response, mapping) {
@@ -555,12 +580,24 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
         mark('configurar endpoint', { endpoint_uri_resolvido: endpointUri, endpoint_uri_origem: resolvido.origem });
       }
 
-      // Rascunho já criado por este formulário é reaproveitado — nunca cria outro DRAFT.
+      // Só o RASCUNHO deste formulário é reaproveitado. Flow já publicado não recebe
+      // asset novo: cada nova versão nasce em um Flow novo na Meta.
       const draft = existing?.meta_flow_id && !['published', 'deprecated'].includes(String(existing.status || '').toLowerCase())
         ? existing.meta_flow_id
         : null;
-      let metaFlowId = draft || body.meta_flow_id || existing?.meta_flow_id || null;
-      let formId = existing?.id || null;
+      let metaFlowId = draft || null;
+      // Sem rascunho salvo: só aproveita o Flow informado se ele ainda estiver em DRAFT na Meta.
+      const anterior = draft ? null : (body.meta_flow_id || existing?.meta_flow_id || null);
+      if (!metaFlowId && anterior) {
+        const atual = await getFlow(creds, anterior).catch(() => null);
+        if (atual && String(atual.status || '').toUpperCase() === 'DRAFT') {
+          metaFlowId = anterior;
+          mark('reaproveitar rascunho', { meta_flow_id: anterior });
+        } else {
+          mark('criar', { motivo: 'versao_anterior_publicada', meta_flow_id_anterior: anterior, status_anterior: atual?.status || null });
+        }
+      }
+      let formId = existing?.id || body.form_id || null;
 
       // 1) Criar o Flow já com endpoint_uri · 2) enviar o JSON (asset)
       if (!metaFlowId) {
@@ -572,12 +609,12 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
         mark('criar', { meta_flow_id: metaFlowId, endpoint_uri: endpointUri || null });
         // Guarda o rascunho JÁ: se uma etapa seguinte falhar, a próxima tentativa
         // continua neste mesmo Flow (e o editor consegue limpá-lo depois).
-        formId = await saveForm(pool, {
+        formId = await step('salvar', () => saveForm(pool, {
           id: formId, ...base, base44_flow_id: body.base44_flow_id || existing?.base44_flow_id || null,
           meta_flow_id: metaFlowId, name: body.name || created.name || existing?.name || 'Formulário',
-          categories: body.categories || ['OTHER'], status: 'draft',
+          categories: body.categories || ['OTHER'], status: 'draft', previous_meta_flow_id: anterior,
           screens: body.screens || existing?.screens || null, flow_json: flowJson || null,
-        });
+        }));
         console.log(`[FLOW API] rascunho meta=${metaFlowId} form=${formId} endpoint=${endpointUri || '-'}`);
       } else if (flowJson) {
         await step('enviar asset', () => uploadFlowJson(creds, metaFlowId, flowJson));
@@ -614,19 +651,19 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
         const blockers = endpointBlockers(details);
         if (blockers.length) return send(200, { ok: false, stage: 'configurar endpoint', endpoint_uri: details?.endpoint_uri || endpointUri, error: blockers.join(' '), trace, http_status: 400 });
       }
-      const id = await saveForm(pool, {
+      const id = await step('salvar', () => saveForm(pool, {
         id: formId, ...base, base44_flow_id: body.base44_flow_id || existing?.base44_flow_id || null,
         meta_flow_id: metaFlowId, name: body.name || details.name || existing?.name || 'Formulário',
         categories: body.categories || details.categories || ['OTHER'], status: (details.status || 'DRAFT').toLowerCase(),
         screens: body.screens || existing?.screens || null, flow_json: body.screens && flowJson ? flowJson : (existing?.flow_json || null),
         json_version: details.json_version || null, preview_url: details.preview?.preview_url || null,
-        validation_errors: details.validation_errors || [],
-      });
+        validation_errors: details.validation_errors || [], previous_meta_flow_id: anterior,
+      }));
       return send(200, {
         ok: true, form_id: id, meta_flow_id: metaFlowId, name: details.name, status: details.status,
         endpoint_uri: details.endpoint_uri || endpointUri || null, draft: !!(metaFlowId && String(details.status || '').toUpperCase() === 'DRAFT'),
         validation_errors: details.validation_errors || [], preview_url: details.preview?.preview_url || null,
-        json_version: details.json_version || null, trace,
+        json_version: details.json_version || null, previous_meta_flow_id: anterior || null, trace,
       });
     }
 
@@ -645,6 +682,13 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
         meta_flow_id: metaFlowId, status: details?.status || null, endpoint_uri: details?.endpoint_uri || null,
         health: details?.health_status?.can_send_message || null, validation_errors: (details?.validation_errors || []).length,
       });
+
+      // Flow que já está publicado não é publicado de novo.
+      if (String(details?.status || '').toUpperCase() === 'PUBLISHED') {
+        mark('publicar', { meta_flow_id: metaFlowId, status: 'PUBLISHED', ja_publicado: true });
+        if (existing) await step('salvar', () => saveForm(pool, { ...existing, status: 'published', validation_errors: [] }));
+        return send(200, { ok: true, meta_flow_id: metaFlowId, status: 'PUBLISHED', endpoint_uri: details?.endpoint_uri || null, trace });
+      }
 
       // 2) Flow que exige endpoint (data_api_version): configura e confere antes de publicar.
       const precisa = !!body.booking || flowWithEndpoint({}, existing?.flow_json)
@@ -696,7 +740,7 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
       await step('publicar', () => publishFlow(creds, metaFlowId));
       const after = await step('validar', () => getFlow(creds, metaFlowId));
       mark('publicar', { meta_flow_id: metaFlowId, status: after?.status || 'PUBLISHED', endpoint_uri: after?.endpoint_uri || null });
-      if (existing) await saveForm(pool, { ...existing, status: (after.status || 'published').toLowerCase(), validation_errors: [] });
+      if (existing) await step('salvar', () => saveForm(pool, { ...existing, status: (after.status || 'published').toLowerCase(), validation_errors: [] }));
       console.log(`[FLOW API] publicado meta=${metaFlowId} status=${after.status || 'PUBLISHED'} endpoint=${after.endpoint_uri ? 'ok' : '-'}`);
       return send(200, { ok: true, meta_flow_id: metaFlowId, status: after.status || 'PUBLISHED', endpoint_uri: after.endpoint_uri || null, trace });
     }
