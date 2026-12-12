@@ -3,6 +3,7 @@
 // null = falta configuração ou falhou: quem chama pede ao Base44 como antes.
 const crypto = require('crypto');
 const { loadAiBundle, settingsPool } = require('./botSettings');
+const { accountKey } = require('./accountKey');
 
 const DOMAIN = process.env.RAILWAY_PUBLIC_DOMAIN;
 const KEEP_DAYS = 7;
@@ -12,10 +13,12 @@ async function generateVoice({ companyId, text, cfg, flowId, nodeId, contactId, 
   if (!pool || !DOMAIN) return null;
   const el = (await loadAiBundle(companyId))?.el;
   const vId = cfg.voice_id || el?.default_voice_id;
-  if (!el?.key || !vId) return null;
-  const mId = cfg.model_id || el.default_model_id || 'eleven_multilingual_v2';
+  // Conta escolhida no bloco > chave da conexão
+  const elKey = (cfg?.api_account_id ? await accountKey(cfg.api_account_id, companyId) : null) || el?.key;
+  if (!elKey || !vId) return null;
+  const mId = cfg.model_id || el?.default_model_id || 'eleven_multilingual_v2';
   const custom = cfg.use_default_settings === false;
-  const pick = (k) => (custom ? cfg[k] : undefined) ?? el[`default_${k}`];
+  const pick = (k) => (custom ? cfg[k] : undefined) ?? el?.[`default_${k}`];
   const settings = {
     stability: pick('stability') ?? 0.5, similarity_boost: pick('similarity_boost') ?? 0.75,
     style: pick('style') ?? 0, use_speaker_boost: pick('use_speaker_boost') ?? true,
@@ -30,7 +33,7 @@ async function generateVoice({ companyId, text, cfg, flowId, nodeId, contactId, 
   try {
     const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${vId}?output_format=${fmt}`, {
       method: 'POST',
-      headers: { 'xi-api-key': el.key, 'Content-Type': 'application/json', Accept: mime },
+      headers: { 'xi-api-key': elKey, 'Content-Type': 'application/json', Accept: mime },
       body: JSON.stringify({ text, model_id: mId, voice_settings: settings }),
       signal: AbortSignal.timeout(60000),
     });

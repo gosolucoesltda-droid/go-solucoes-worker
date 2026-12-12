@@ -2,10 +2,49 @@
 // - Um único par RSA 2048 atende todos os números; a pública é cadastrada em cada número.
 // - A privada vem de FLOW_BOOKING_PRIVATE_KEY (Railway) e nunca vai para log.
 const crypto = require('crypto');
-const { createFlow, getFlow, publishFlow, setEncryptionKey, getEncryption } = require('./flowGraph');
-const { bookingFlowJson } = require('./bookingFlowJson');
+const { createFlow, getFlow, publishFlow, deprecateFlow, deleteFlow, setEncryptionKey, getEncryption } = require('./flowGraph');
+const { bookingFlowJson, normalizeFields, hashFlowJson } = require('./bookingFlowJson');
 const { loadCreds } = require('./botSettings');
 const { versionInfo } = require('./buildInfo');
+
+const APP_URL = String(process.env.APP_URL || 'https://gocrm.base44.app').replace(/\/+$/, '');
+const opcoesDe = (t) => (t?.opcoes_duracao || []).map((o) => Number(o?.minutos)).filter((n) => n > 0);
+
+/** Tipos ativos do calendário do bloco (mesma lista da página pública). */
+async function pageTipos(slug) {
+  if (!slug) return [];
+  try {
+    const res = await fetch(`${APP_URL}/functions/publicBooking`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'get_page', slug }),
+      signal: AbortSignal.timeout(4000),
+    });
+    const data = await res.json().catch(() => null);
+    return data?.ok ? (data.tipos || []) : [];
+  } catch (e) {
+    console.warn('[FLOW-BOOKING] tipos do calendário não lidos:', e.message);
+    return [];
+  }
+}
+
+/**
+ * Telas de escolha só entram no JSON quando o contato tem o que escolher:
+ * - TIPO: só quando o bloco não define o tipo e o calendário tem mais de um.
+ * - DURAÇÃO: só quando a duração não é fixa no bloco e o tipo tem mais de uma opção.
+ */
+async function screenHints(spec = {}) {
+  const tipos = await pageTipos(spec.booking_slug || '');
+  const tipoDefinido = !!(spec.tipo_id || spec.tipo_reserva_id);
+  const tipo = spec.tipo_id
+    ? (tipos.find((t) => String(t.id) === String(spec.tipo_id)) || null)
+    : (tipos.length === 1 ? tipos[0] : null);
+  const duracaoFixa = spec.duracao_modo === 'fixa' || spec.duracao_modo === 'variavel';
+  const showTipo = !tipoDefinido && tipos.length > 1;
+  // Tipo definido fora da lista pública: mantém a tela para não faltar passo no Flow
+  const showDuracao = !duracaoFixa && (tipo ? opcoesDe(tipo).length > 1 : tipos.length > 1 || tipoDefinido);
+  return { showTipo, showDuracao };
+}
 
 let PRIVATE_KEY = null;
 let PUBLIC_PEM = '';
@@ -57,6 +96,8 @@ function friendly(message) {
   const m = String(message || '');
   if (/public.?key/i.test(m)) return 'A Meta recusou a chave de criptografia do número. Use "Recadastrar chave em todas as conexões".';
   if (/endpoint/i.test(m) && /health|ping|unreachable/i.test(m)) return 'A Meta não conseguiu falar com o servidor de agendamento. Verifique se o worker está no ar.';
+  if (/endpoint_uri/i.test(m) && /not a valid uri|invalid uri/i.test(m)) return 'A URL do endpoint de agendamento está inválida. Confira FLOW_BOOKING_ENDPOINT_BASE no Railway.';
+  if (/endpoint_uri/i.test(m)) return 'O endpoint do formulário de agendamento não está configurado na Meta.';
   if (/json/i.test(m) && /invalid|validation/i.test(m)) return 'A Meta recusou a estrutura do formulário de agendamento.';
   if (/integridade|integrity|139000|4233020/i.test(m)) return INTEGRITY_MESSAGE;
   return m || 'Não foi possível preparar o agendamento no WhatsApp.';
@@ -92,18 +133,38 @@ async function registerKey(pool, { companyId, connectionId, creds }) {
     });
     return { ok: false, code: 'no_key', error: NO_KEY_MESSAGE };
   }
-  try {
-    await setEncryptionKey(creds, publicKeyPem());
-  } catch (e) {
-    await saveStatus(pool, { companyId, connectionId, creds, patch: { last_error: friendly(e.message), key_fingerprint: keyFingerprint() } });
-    return { ok: false, error: friendly(e.message) };
-  }
+  // Reaproveita a chave que JÁ está registrada no número quando é a mesma:
+  // o Flow antigo continua valendo e a publicação não mexe na chave a cada vez.
+  const sameKey = (a, b) => String(a || '').replace(/\s+/g, '') === String(b || '').replace(/\s+/g, '');
   let status = 'VALID';
+  let atual = null;
   try {
-    const st = await getEncryption(creds);
-    status = st?.business_public_key_signature_status || 'VALID';
+    atual = await getEncryption(creds);
   } catch (e) {
-    console.warn('[FLOW-BOOKING] status da chave não lido:', e.message);
+    console.warn('[FLOW-BOOKING] chave atual não lida:', e.message);
+  }
+
+  const registrada = String(atual?.business_public_key || '');
+  const assinatura = String(atual?.business_public_key_signature_status || 'VALID');
+  // Mesma chave do ambiente e assinatura saudável → não reenvia nada
+  const reaproveita = !!registrada && sameKey(registrada, publicKeyPem()) && assinatura !== 'MISMATCH';
+
+  if (reaproveita) {
+    status = assinatura;
+    console.log('[FLOW-BOOKING] chave do número reaproveitada (mesma do ambiente)');
+  } else {
+    try {
+      await setEncryptionKey(creds, publicKeyPem());
+    } catch (e) {
+      await saveStatus(pool, { companyId, connectionId, creds, patch: { last_error: friendly(e.message), key_fingerprint: keyFingerprint() } });
+      return { ok: false, error: friendly(e.message) };
+    }
+    try {
+      const st = await getEncryption(creds);
+      status = st?.business_public_key_signature_status || 'VALID';
+    } catch (e) {
+      console.warn('[FLOW-BOOKING] status da chave não lido:', e.message);
+    }
   }
   await saveStatus(pool, {
     companyId, connectionId, creds,
@@ -148,24 +209,53 @@ async function ensureBookingFlow(pool, { companyId, connectionId, creds, endpoin
   if (!key.ok) return { ok: false, error: key.error };
 
   const { rows } = await pool.query(
-    `select id, meta_flow_id from whatsapp_flow_forms where connection_id = $1 and kind = 'booking' order by updated_at desc limit 1`,
+    `select id, meta_flow_id, md5(flow_json::text) as hash from whatsapp_flow_forms where connection_id = $1 and kind = 'booking' order by updated_at desc limit 1`,
     [connectionId],
   );
   const current = rows[0];
 
+  const endpointUri = `${String(endpointBase).replace(/\/+$/, '')}/flows/booking?c=${encodeURIComponent(connectionId)}`;
+  const flowJson = bookingFlowJson({ logoUrl });
+  // Estrutura nova (telas de tipo/duração) republica o Flow já existente da conexão
+  const { rows: hashRows } = await pool.query(`select md5($1::jsonb::text) as hash`, [JSON.stringify(flowJson)]);
+  const jsonMudou = !current || current.hash !== hashRows[0]?.hash;
+
   if (current?.meta_flow_id) {
     const details = await getFlow(creds, current.meta_flow_id).catch(() => null);
-    if (details?.status === 'PUBLISHED' && !(details.validation_errors || []).length) {
+    if (details?.status === 'PUBLISHED' && !(details.validation_errors || []).length && !jsonMudou) {
       await saveStatus(pool, {
         companyId, connectionId, creds,
         patch: { meta_flow_id: current.meta_flow_id, flow_status: 'PUBLISHED', endpoint_uri: details.endpoint_uri || null, last_error: null },
       });
       return { ok: true, meta_flow_id: current.meta_flow_id, status: 'PUBLISHED' };
     }
+    if (jsonMudou) {
+      // Atualiza o JSON do Flow existente e publica de novo (mesmo id, mesmas mensagens enviadas)
+      try {
+        await uploadFlowJson(creds, current.meta_flow_id, flowJson);
+        await publishFlow(creds, current.meta_flow_id).catch((e) => console.warn('[FLOW-BOOKING] publicar atualização:', e.message));
+        const atualizado = await getFlow(creds, current.meta_flow_id).catch(() => null);
+        const erros = atualizado?.validation_errors || [];
+        if (!erros.length && atualizado?.status === 'PUBLISHED') {
+          await saveBookingForm(pool, {
+            existingId: current.id, companyId, connectionId, creds, metaFlowId: current.meta_flow_id, flowJson,
+            status: String(atualizado.status || 'published').toLowerCase(),
+            validationErrors: erros, jsonVersion: atualizado.json_version || null,
+            previewUrl: atualizado.preview?.preview_url || null,
+          });
+          await saveStatus(pool, {
+            companyId, connectionId, creds,
+            patch: { meta_flow_id: current.meta_flow_id, flow_status: 'PUBLISHED', endpoint_uri: atualizado.endpoint_uri || endpointUri, last_error: null },
+          });
+          console.log(`[FLOW-BOOKING] Flow de agendamento atualizado e republicado (${current.meta_flow_id})`);
+          return { ok: true, meta_flow_id: current.meta_flow_id, status: 'PUBLISHED', updated: true };
+        }
+        console.warn('[FLOW-BOOKING] atualização do Flow recusada:', (erros[0]?.message) || atualizado?.status);
+      } catch (e) {
+        console.warn('[FLOW-BOOKING] falha ao atualizar o Flow existente:', e.message);
+      }
+    }
   }
-
-  const endpointUri = `${String(endpointBase).replace(/\/+$/, '')}/flows/booking?c=${encodeURIComponent(connectionId)}`;
-  const flowJson = bookingFlowJson({ logoUrl });
   let created;
   try {
     created = await createFlow(creds, {
@@ -264,7 +354,173 @@ async function rotateAll(pool, { companyId } = {}) {
   return out;
 }
 
+// ── Log de publicação (criação/validação/publicação/descontinuação) ──
+let logTableReady = false;
+async function logPublish(pool, row) {
+  if (!pool) return;
+  try {
+    if (!logTableReady) {
+      await pool.query(`create table if not exists whatsapp_flow_publish_log (
+        id text primary key,
+        company_id text,
+        connection_id text,
+        base44_flow_id text,
+        node_id text,
+        block_id text,
+        meta_flow_id text,
+        version int,
+        hash text,
+        action text,
+        status text,
+        response jsonb,
+        created_at timestamptz default now()
+      )`);
+      logTableReady = true;
+    }
+    await pool.query(
+      `insert into whatsapp_flow_publish_log
+        (id, company_id, connection_id, base44_flow_id, node_id, block_id, meta_flow_id, version, hash, action, status, response)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)`,
+      [crypto.randomBytes(12).toString('hex'), row.company_id || null, row.connection_id || null,
+        row.base44_flow_id || null, row.node_id || null, row.block_id || null, row.meta_flow_id || null,
+        row.version ?? null, row.hash || null, row.action || 'publish', row.status || null,
+        JSON.stringify(row.response || {})],
+    );
+  } catch (e) {
+    console.warn('[FLOW-BOOKING] log de publicação não gravado:', e.message);
+  }
+}
+
+// Erros da Meta traduzidos, apontando o campo/tela quando o caminho permite.
+const ERROR_RULES = [
+  { re: /property\s+"?([\w.-]+)"?\s+is missing|missing required|is required|must be provided/i, msg: (m) => `Falta um dado obrigatório${m[1] ? ` ("${m[1]}")` : ''}.` },
+  { re: /already used|duplicated?|not unique/i, msg: () => 'Há um nome de campo repetido no formulário.' },
+  { re: /must not be empty|cannot be empty|is empty/i, msg: () => 'Um texto obrigatório ficou vazio.' },
+  { re: /too long|max length|characters?/i, msg: () => 'Um texto passou do limite de caracteres da Meta (rótulos até 20 letras).' },
+  { re: /invalid value|invalid input|not a valid|invalid format/i, msg: () => 'Um valor está em formato inválido.' },
+  { re: /name .*pattern|invalid name/i, msg: () => 'Um nome interno de campo ficou inválido.' },
+  { re: /terminal|complete action|success screen/i, msg: () => 'A última tela precisa concluir o formulário.' },
+];
+function translateErrors(errors, fields) {
+  return (errors || []).map((e) => {
+    const technical = String(e?.error_description || e?.message || e?.error_user_msg || JSON.stringify(e));
+    const hay = [e?.path, e?.pointer, (e?.pointers || []).map((p) => p?.path).join(' '), technical].filter(Boolean).join(' ');
+    const screen = (hay.match(/screens\[(\d+)\]/) || [])[1];
+    const hit = fields.find((f) => new RegExp(`(?:name|label)\\s*[:=]?\\s*"?${f.name}"?`, 'i').test(hay))
+      || fields.find((f) => hay.toLowerCase().includes(String(f.label || '').toLowerCase()) && f.label);
+    const rule = ERROR_RULES.find((r) => r.re.test(technical));
+    const msg = rule ? rule.msg(technical.match(rule.re) || []) : 'A Meta recusou parte do formulário.';
+    const onde = hit ? ` Campo "${hit.label}".` : screen !== undefined ? ` Tela ${Number(screen) + 1}.` : '';
+    return { message: `${msg}${onde}`, technical: technical.slice(0, 400), field: hit?.name || null };
+  });
+}
+
+/**
+ * Publica o Flow do bloco de agendamento a partir da configuração atual:
+ * cria → valida → publica → descontinua o anterior.
+ * Hash igual ao último publicado = nada é criado na Meta.
+ */
+async function publishBookingFlow(pool, { companyId, connectionId, creds, endpointBase, spec, previous, base44FlowId, nodeId, blockId }) {
+  if (!creds?.phone_number_id || !creds?.waba_id) return { ok: false, status: 'error', error: 'WhatsApp não conectado para esta conexão' };
+  if (!ensureKeys()) return { ok: false, status: 'error', code: 'no_key', error: NO_KEY_MESSAGE };
+  if (!endpointBase) return { ok: false, status: 'error', error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)' };
+
+  const fields = normalizeFields(spec?.fields || []);
+  const hints = await screenHints(spec || {});
+  const flowJson = bookingFlowJson({ logoUrl: spec?.logo_url || '', fields, ...hints });
+  const hash = hashFlowJson(flowJson);
+  const prev = previous || {};
+
+  // Hash igual ao publicado: não cria nada na Meta.
+  if (prev.flow_id && prev.flow_hash === hash) {
+    const details = await getFlow(creds, prev.flow_id).catch(() => null);
+    if (details?.status === 'PUBLISHED') {
+      return { ok: true, unchanged: true, meta_flow_id: prev.flow_id, version: Number(prev.flow_version) || 0, hash, status: 'PUBLISHED' };
+    }
+  }
+
+  const key = await registerKey(pool, { companyId, connectionId, creds });
+  if (!key.ok) return { ok: false, status: 'error', error: key.error };
+
+  const version = Math.max(1, Number(prev.flow_version) || 0) + 1;
+  const endpointUri = `${String(endpointBase).replace(/\/+$/, '')}/flows/booking?c=${encodeURIComponent(connectionId)}`;
+  const log = (action, status, response, metaFlowId) => logPublish(pool, {
+    company_id: companyId, connection_id: connectionId, base44_flow_id: base44FlowId || null,
+    node_id: nodeId || null, block_id: blockId || null, meta_flow_id: metaFlowId || null,
+    version, hash, action, status, response,
+  });
+
+  let created;
+  try {
+    created = await createFlow(creds, {
+      name: `Agendamento - v${version}`,
+      categories: ['APPOINTMENT_BOOKING'],
+      flow_json: flowJson,
+      endpoint_uri: endpointUri,
+    });
+  } catch (e) {
+    await log('create', 'error', { error: e.message, meta: e.meta || null }, null);
+    return { ok: false, status: 'error', error: friendly(e.message), meta_error: e.meta || null };
+  }
+
+  const metaFlowId = created.id;
+  await log('create', 'created', { name: created.name || null, endpoint_uri: endpointUri }, metaFlowId);
+
+  let details = await getFlow(creds, metaFlowId).catch(() => null);
+  let errors = details?.validation_errors || [];
+  if (errors.length) {
+    // Não publica: apaga o rascunho recusado e devolve os erros em português.
+    await deleteFlow(creds, metaFlowId).catch(() => {});
+    await log('validate', 'invalid', { errors }, metaFlowId);
+    return { ok: false, status: 'invalid', error: 'A Meta recusou o formulário — corrija os campos indicados.', errors: translateErrors(errors, fields) };
+  }
+
+  try {
+    await publishFlow(creds, metaFlowId);
+  } catch (e) {
+    await log('publish', 'error', { error: e.message, meta: e.meta || null }, metaFlowId);
+    return { ok: false, status: 'error', error: friendly(e.message), meta_error: e.meta || null, meta_flow_id: metaFlowId };
+  }
+
+  details = await getFlow(creds, metaFlowId).catch(() => details);
+  errors = details?.validation_errors || [];
+  if (errors.length || details?.status !== 'PUBLISHED') {
+    await log('publish', 'error', { status: details?.status || null, errors }, metaFlowId);
+    return {
+      ok: false, status: 'error', meta_flow_id: metaFlowId,
+      error: details?.status !== 'PUBLISHED'
+        ? `A Meta não confirmou a publicação (status ${details?.status || 'desconhecido'}).`
+        : 'A Meta recusou o formulário — corrija os campos indicados.',
+      errors: translateErrors(errors, fields),
+    };
+  }
+
+  // Só descontinua o anterior depois que o novo está publicado.
+  let deprecated = null;
+  if (prev.flow_id && prev.flow_id !== metaFlowId) {
+    try {
+      await deprecateFlow(creds, prev.flow_id);
+      deprecated = prev.flow_id;
+      await log('deprecate', 'deprecated', { replaced_by: metaFlowId }, prev.flow_id);
+    } catch (e) {
+      console.warn(`[FLOW-BOOKING] descontinuar ${prev.flow_id}:`, e.message);
+      await log('deprecate', 'error', { error: e.message }, prev.flow_id);
+    }
+  }
+
+  await log('publish', 'published', {
+    version, preview_url: details?.preview?.preview_url || null, json_version: details?.json_version || null,
+  }, metaFlowId);
+  console.log(`[FLOW-BOOKING] Flow do bloco publicado v${version} conn=${String(connectionId).slice(0, 8)}… meta=${metaFlowId} hash=${hash.slice(0, 12)}…`);
+
+  return {
+    ok: true, meta_flow_id: metaFlowId, version, hash, status: 'PUBLISHED',
+    published_at: new Date().toISOString(), deprecated,
+    preview_url: details?.preview?.preview_url || null, json_version: details?.json_version || null,
+  };
+}
+
 module.exports = {
   privateKey, publicKeyPem, keyFingerprint, isEphemeral, hasKey, NO_KEY_MESSAGE,
-  ensureBookingFlow, bookingStatus, registerKey, rotateAll, friendly,
+  ensureBookingFlow, publishBookingFlow, bookingStatus, registerKey, rotateAll, friendly,
 };

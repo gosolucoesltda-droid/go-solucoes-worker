@@ -6,7 +6,9 @@
 const { buildSystemPrompt, matchByLabel } = require('./aiPrompt');
 const { getCreds, metaPost, payloadFor, runFast } = require('./fastPath');
 const { recordFast } = require('./supabaseRecorder');
+const { showTyping } = require('./typingIndicator');
 const { loadAiBundle } = require('./botSettings');
+const { accountKey } = require('./accountKey');
 
 const APP_URL = process.env.APP_URL || 'https://gocrm.base44.app';
 const WORKER_SECRET = process.env.WORKER_SECRET;
@@ -24,6 +26,19 @@ async function getBundle(companyId) {
   if (!data.ok) throw new Error(data.error || 'sem agente');
   bundles.set(companyId, { data, exp: Date.now() + BUNDLE_TTL_MS });
   return data;
+}
+
+// Limite por contato: um contato (ou robô) não pode estourar a conta da OpenAI
+const CONTACT_WINDOW_MS = 60 * 60 * 1000;
+const CONTACT_MAX_REPLIES = 40;
+const contactHits = new Map();
+function contactLimited(phone) {
+  const now = Date.now();
+  const list = (contactHits.get(phone) || []).filter((t) => now - t < CONTACT_WINDOW_MS);
+  list.push(now);
+  contactHits.set(phone, list);
+  if (contactHits.size > 5000) contactHits.clear();
+  return list.length > CONTACT_MAX_REPLIES;
 }
 
 const supportsVision = (m) => /4o|4-turbo|vision|gpt-5|o1|o3|o4/.test((m || '').toLowerCase());
@@ -89,7 +104,9 @@ async function history(pool, contactId, count) {
 
 async function speak(creds, to, el, p, text) {
   const vId = p.el_voice_id || el.default_voice_id;
-  if (!el.key || !vId) throw new Error('ElevenLabs sem chave ou voz');
+  // Conta escolhida no bloco > chave da conexão
+  const elKey = (p.el_account_id ? await accountKey(p.el_account_id, p.company_id) : null) || el.key;
+  if (!elKey || !vId) throw new Error('ElevenLabs sem chave ou voz');
   const mId = p.el_model_id || el.default_model_id || 'eleven_multilingual_v2';
   const settings = {
     stability: p.el_stability ?? el.default_stability ?? 0.5, similarity_boost: p.el_similarity_boost ?? el.default_similarity_boost ?? 0.75,
@@ -97,7 +114,7 @@ async function speak(creds, to, el, p, text) {
   };
   const t = Date.now();
   const tts = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${vId}?output_format=opus_48000_64`, {
-    method: 'POST', headers: { 'xi-api-key': el.key, 'Content-Type': 'application/json', Accept: 'audio/ogg' },
+    method: 'POST', headers: { 'xi-api-key': elKey, 'Content-Type': 'application/json', Accept: 'audio/ogg' },
     body: JSON.stringify({ text, model_id: mId, voice_settings: settings }),
   });
   const log = { voice_id: vId, model_id: mId, characters_used: text.length, input_text: text, rendered_text: text };
@@ -129,6 +146,7 @@ async function processAi(pool, p) {
   if (!text.trim()) { if (type !== 'image') return { ok: true, skipped: true, reason: 'Mensagem vazia' }; text = '[imagem]'; }
   if (!['text', 'interactive', 'audio', 'image'].includes(type)) return { ok: true, skipped: true, reason: 'Tipo de mensagem não suportado pelo agente' };
   if (text.length > 4000) return { ok: true, skipped: true, reason: 'Mensagem muito longa (>4000 chars)' };
+  if (contactLimited(phone)) return { ok: true, skipped: true, reason: 'Limite de respostas de IA por contato atingido (1h)' };
 
   const bundle = await getBundle(company);
   const agent = bundle.agent;
@@ -138,12 +156,14 @@ async function processAi(pool, p) {
     p.contact_id ? [p.contact_id] : [company, phone]);
   if (!contact) return { fallback: true };
   const creds = await getCreds(company, p.connection_id || contact.connection_id);
-  const key = bundle.openai_key;
+  // Conta OpenAI escolhida no bloco > chave do agente
+  const key = (p.account_id ? await accountKey(p.account_id, company) : null) || bundle.openai_key;
   const record = { contact_id: contact.id, agent_id: agent.id, messages: [], log: null, el_log: null };
   const rMode = p.response_mode || 'single';
   // No bloco do fluxo quem chama pode pedir o envio direto (force_send) e a gravação por conta dele
   const suppress = rMode === 'single' && !p.force_send;
   if (!key) return { ok: false, error: 'API key OpenAI não configurada' };
+  await showTyping(creds, contact.id);
 
   if (type === 'audio' && ['', '[áudio]', '[audio]'].includes(text.trim().toLowerCase())) {
     if (agent.whisper_enabled === false) return { ok: true, skipped: true, reason: 'Transcrição de áudio desativada (Whisper off)' };

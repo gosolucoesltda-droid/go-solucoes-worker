@@ -11,13 +11,18 @@
 // ═══════════════════════════════════════════════════════════
 const crypto = require('crypto');
 const { privateKey } = require('./bookingFlowSetup');
-const { DATA_API_VERSION } = require('./bookingFlowJson');
+const { DATA_API_VERSION, bookingFields } = require('./bookingFlowJson');
 
 const APP_URL = process.env.APP_URL || 'https://gocrm.base44.app';
 const CACHE_TTL_MS = 60 * 1000;
 const CACHE_KEEP_MS = 10 * 60 * 1000;
 const MSG_ERRO = 'Não consegui carregar os horários. Tente novamente em instantes.';
 const SCREENS = ['DATA', 'HORARIO', 'DADOS'];
+// Telas do modelo antigo: quem chega com estes ids é atendido pelo fluxo de baixo.
+// Qualquer outro id vem do Flow gerado pelo formulário (CALENDARIO/HORARIOS/CONFIRMACAO).
+const LEGACY_SCREENS = new Set(['TIPO', 'DURACAO', 'DATA', 'HORARIO', 'DADOS', 'SUCCESS']);
+// Telas do agendamento geradas pelo formulário (o resto é tela do formulário)
+const BOOKING_SCREENS = new Set(['CALENDARIO', 'HORARIOS', 'CONFIRMACAO', 'SUCESSO']);
 const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
 const WEEKDAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
@@ -77,29 +82,37 @@ function bookingMetrics() {
 }
 const bootedAt = Date.now();
 
-// ── cache curto por token (nunca usado para confirmar/criar) ──
-const linkCache = new Map(); // token -> { at, availability, slots: { 'YYYY-MM-DD': { at, slots } } }
-function cacheOf(token) {
+// ── cache curto por token + tipo/duração (nunca usado para confirmar/criar) ──
+const linkCache = new Map(); // chave -> { at, value }
+const cacheKey = (token, kind, extra = '') => `${token}|${kind}|${extra}`;
+function cacheGet(key) {
+  const hit = linkCache.get(key);
+  return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.value : null;
+}
+function cacheSet(key, value) {
   const now = Date.now();
-  for (const [key, entry] of linkCache) if (now - entry.at > CACHE_KEEP_MS) linkCache.delete(key);
-  let entry = linkCache.get(token);
-  if (!entry) { entry = { at: now, availability: null, slots: {} }; linkCache.set(token, entry); }
-  entry.at = now;
-  return entry;
+  if (linkCache.size > 500) {
+    for (const [k, entry] of linkCache) if (now - entry.at > CACHE_KEEP_MS) linkCache.delete(k);
+  }
+  linkCache.set(key, { at: now, value });
 }
-function readAvailability(token) {
-  const hit = linkCache.get(token)?.availability;
-  return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.days : null;
+function readAvailability(token, tipoId, duracao) {
+  return cacheGet(cacheKey(token, 'avail', `${tipoId || ''}:${duracao || ''}`));
 }
-function writeAvailability(token, days) {
-  cacheOf(token).availability = { at: Date.now(), days };
+function writeAvailability(token, tipoId, duracao, days) {
+  cacheSet(cacheKey(token, 'avail', `${tipoId || ''}:${duracao || ''}`), days);
 }
-function readSlots(token, date) {
-  const hit = linkCache.get(token)?.slots?.[date];
-  return hit && Date.now() - hit.at < CACHE_TTL_MS ? hit.slots : null;
+function readSlots(token, date, tipoId, duracao) {
+  return cacheGet(cacheKey(token, 'slots', `${date}:${tipoId || ''}:${duracao || ''}`));
 }
-function writeSlots(token, date, slots) {
-  cacheOf(token).slots[date] = { at: Date.now(), slots };
+function writeSlots(token, date, tipoId, duracao, slots) {
+  cacheSet(cacheKey(token, 'slots', `${date}:${tipoId || ''}:${duracao || ''}`), slots);
+}
+function readPage(token) {
+  return cacheGet(cacheKey(token, 'page'));
+}
+function writePage(token, page) {
+  cacheSet(cacheKey(token, 'page'), page);
 }
 
 // ── chamadas ao Base44 (mesmas funções da página pública) ──
@@ -115,15 +128,24 @@ async function bookingApi(body, timeout = 4500) {
   return data;
 }
 
-// skip_resume: cria o agendamento mas não avança o fluxo —
-// a saída só acontece quando a resposta (nfm_reply) volta para o fluxo.
-async function submitAnswers(link, blockId, { date, time, note }) {
+// Confirmação: cria o agendamento e retoma o fluxo na mesma hora (sem esperar o nfm_reply).
+async function submitAnswers(link, blockId, { date, time, note, tipoId, duracao, fields, contactName, contactEmail }) {
   const res = await fetch(`${APP_URL}/functions/formPageApi`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      action: 'submit', token: link.token, skip_resume: true,
-      answers: { [blockId]: { date, time, note: note || '', confirmed: true } },
+      action: 'submit', token: link.token,
+      answers: {
+        [blockId]: {
+          date, time, note: note || '', confirmed: true,
+          tipo_id: tipoId || '', duracao: duracao ? Number(duracao) : null,
+          // Respostas dos campos configurados no bloco (nome, e-mail, observação…)
+          fields: fields || {},
+          // Nome e e-mail respondidos no formulário: vão para o agendamento
+          ...(contactName ? { contact_name: contactName } : {}),
+          ...(contactEmail ? { contact_email: contactEmail } : {}),
+        },
+      },
     }),
     signal: AbortSignal.timeout(9000),
   });
@@ -155,6 +177,73 @@ function bookingBlockOf(link) {
   return null;
 }
 
+// ── tipo e duração (resolvidos no envio do bloco e congelados no link) ──
+const bookingCfg = (link) => bookingBlockOf(link)?.booking || {};
+
+function tipoDoBloco(cfg) {
+  if (!cfg?.tipo_id) return null;
+  return {
+    id: String(cfg.tipo_id),
+    nome: String(cfg.tipo_nome || ''),
+    modo: cfg.tipo_modo === 'cliente_escolhe' ? 'cliente_escolhe' : 'fixa',
+    opcoes_duracao: cfg.opcoes_duracao || [],
+    duracao_minutos: Number(cfg.duracao) || 0,
+  };
+}
+
+const opcoesDe = (tipo) => (tipo?.opcoes_duracao || [])
+  .map((o) => Number(o?.minutos)).filter((n) => n > 0);
+
+function duracaoTexto(min) {
+  const n = Number(min) || 0;
+  if (!n) return '';
+  const h = Math.floor(n / 60);
+  const m = n % 60;
+  if (!h) return `${m}min`;
+  return m ? `${h}h${String(m).padStart(2, '0')}` : `${h}h`;
+}
+
+function tipoScreenData(tipos, error) {
+  return {
+    tipos: (tipos || []).map((t) => ({ id: String(t.id), title: String(t.nome || ''), description: String(t.descricao || '') })),
+    has_error: !!error,
+    error: error || '',
+  };
+}
+
+function duracaoScreenData(tipo, error) {
+  return {
+    tipo: String(tipo?.id || ''),
+    tipo_label: tipo?.nome ? `Duração — ${tipo.nome}` : 'Escolha a duração',
+    duracoes: opcoesDe(tipo).map((m) => ({ id: String(m), title: duracaoTexto(m) })),
+    has_error: !!error,
+    error: error || '',
+  };
+}
+
+/** Tipo escolhido na tela (lista pública do calendário). */
+async function tipoDaTela(link, ctx, id) {
+  const page = await pageFor(link, ctx);
+  const hit = (page?.tipos || []).find((t) => String(t.id) === String(id || ''));
+  if (!hit) return null;
+  return {
+    id: String(hit.id), nome: String(hit.nome || ''),
+    modo: hit.modo === 'cliente_escolhe' ? 'cliente_escolhe' : 'fixa',
+    opcoes_duracao: hit.opcoes_duracao || [],
+  };
+}
+
+/** Tipos ativos do calendário (só quando o bloco não define o tipo). */
+async function pageFor(link, ctx) {
+  const cached = readPage(link.token);
+  if (cached) return cached;
+  const started = Date.now();
+  const res = await bookingApi({ action: 'get_page', slug: bookingCfg(link).slug || '' });
+  writePage(link.token, res);
+  record('TIPO', 'live', Date.now() - started, ctx.meta);
+  return res;
+}
+
 function errorScreen(message, screen = 'DATA') {
   if (screen === 'HORARIO') {
     return { screen: 'HORARIO', data: { date: brtToday(), date_label: 'Escolha um horário', times: [], has_error: true, error: message } };
@@ -168,15 +257,18 @@ function errorScreen(message, screen = 'DATA') {
   };
 }
 
-function dataScreenData(link, days, error) {
+function dataScreenData(link, days, error, sel = {}) {
   const block = bookingBlockOf(link) || {};
   const listMode = block?.booking?.date_format === 'list';
   const open = (days || []).filter((d) => (d.slots || []).length);
   let msg = error || '';
   if (!open.length && !msg) msg = 'Sem horários livres nos próximos dias.';
+  // Tipo e duração viajam com a tela para o passo seguinte
+  const carry = { tipo: sel?.tipo || '', duracao: sel?.duracao || '', tipo_label: sel?.label || '' };
 
   if (listMode) {
     return {
+      ...carry,
       mode_calendar: false, mode_list: true,
       min_date: brtToday(), max_date: (days || []).length ? days[days.length - 1].date : brtToday(),
       unavailable: [],
@@ -185,6 +277,7 @@ function dataScreenData(link, days, error) {
     };
   }
   return {
+    ...carry,
     mode_calendar: true, mode_list: false,
     min_date: brtToday(),
     max_date: (days || []).length ? days[days.length - 1].date : brtToday(),
@@ -194,63 +287,256 @@ function dataScreenData(link, days, error) {
   };
 }
 
-async function availabilityFor(link, ctx) {
-  const cached = readAvailability(link.token);
+async function availabilityFor(link, ctx, sel = {}) {
+  const tipoId = sel.tipo || '';
+  const duracao = sel.duracao || '';
+  const cached = readAvailability(link.token, tipoId, duracao);
   if (cached) {
     record('DATA', 'cache', Date.now() - ctx.t0, ctx.meta);
     return cached;
   }
   const started = Date.now();
-  const res = await bookingApi({ action: 'availability', slug: bookingBlockOf(link)?.booking?.slug || '', days: 60 });
+  const res = await bookingApi({
+    action: 'availability', slug: bookingBlockOf(link)?.booking?.slug || '', days: 60,
+    tipo_agendamento_id: tipoId || null,
+    duracao_substituta: duracao ? Number(duracao) : null,
+  });
   const days = res.days || [];
-  writeAvailability(link.token, days);
+  writeAvailability(link.token, tipoId, duracao, days);
   record('DATA', 'live', Date.now() - started, ctx.meta);
   return days;
 }
 
-async function slotsFor(link, date, ctx) {
-  const fromAvailability = (readAvailability(link.token) || []).find((d) => d.date === date);
+async function slotsFor(link, date, ctx, sel = {}) {
+  const tipoId = sel.tipo || '';
+  const duracao = sel.duracao || '';
+  const fromAvailability = (readAvailability(link.token, tipoId, duracao) || []).find((d) => d.date === date);
   if (fromAvailability) {
     record('HORARIO', 'cache', Date.now() - ctx.t0, ctx.meta);
     return fromAvailability.slots || [];
   }
-  const cached = readSlots(link.token, date);
+  const cached = readSlots(link.token, date, tipoId, duracao);
   if (cached) {
     record('HORARIO', 'cache', Date.now() - ctx.t0, ctx.meta);
     return cached;
   }
   const started = Date.now();
-  const res = await bookingApi({ action: 'get_slots', slug: bookingBlockOf(link)?.booking?.slug || '', date });
+  const res = await bookingApi({
+    action: 'get_slots', slug: bookingBlockOf(link)?.booking?.slug || '', date,
+    tipo_agendamento_id: tipoId || null,
+    duracao_substituta: duracao ? Number(duracao) : null,
+  });
   const slots = res.slots || [];
-  writeSlots(link.token, date, slots);
+  writeSlots(link.token, date, tipoId, duracao, slots);
   record('HORARIO', 'live', Date.now() - started, ctx.meta);
   return slots;
 }
 
-function horarioData(link, date, slots, error) {
+function horarioData(link, date, slots, error, sel = {}) {
   return {
     date,
     date_label: `${longLabel(date)} — escolha um horário`,
     times: (slots || []).map((t) => ({ id: t, title: t })),
+    tipo: sel?.tipo || '',
+    duracao: sel?.duracao || '',
+    tipo_label: sel?.label || '',
     has_error: !!error,
     error: error || '',
   };
 }
 
-function dadosData(link, { date, time, nome }, error) {
+function dadosData(link, { date, time, values, sel }, error) {
   const block = bookingBlockOf(link) || {};
-  const who = nome || link?.form_snapshot?.contact?.nome || 'seu contato';
-  return {
+  const contact = link?.form_snapshot?.contact || {};
+  const fields = bookingFields(block);
+  const who = String(values?.nome || contact?.nome || 'seu contato');
+  const resumo = [sel?.label || '', sel?.duracao ? duracaoTexto(Number(sel.duracao)) : ''].filter(Boolean).join(' · ');
+  const data = {
     date,
     time,
+    tipo: sel?.tipo || '',
+    duracao: sel?.duracao || '',
+    resumo_tipo: resumo,
+    has_resumo: !!resumo,
     summary: `${longLabel(date)}, às ${time}`,
     who: `Agendando como ${who}`,
-    nome: who,
-    note_enabled: block?.booking?.note_enabled !== false,
-    note_label: block?.booking?.note_label || 'Observação (opcional)',
     has_error: !!error,
     error: error || '',
   };
+  // Valor inicial de cada campo configurado (o que o contato já digitou volta ao erro)
+  const known = { nome: contact?.nome || '', email: contact?.email || '', telefone: contact?.telefone || '' };
+  for (const f of fields) {
+    data[`init_${f.name}`] = String(values?.[f.name] ?? known[f.name] ?? '');
+  }
+  return data;
+}
+
+// ═══ Flow do formulário (CALENDARIO → HORARIOS → CONFIRMACAO → SUCESSO) ═══
+// Mesma disponibilidade, mesma chave e mesmo endpoint do modelo antigo.
+// O modelo antigo continua atendido: os dois convivem pelo id da tela.
+
+/** Duração quando o bloco não fixa uma (usa a padrão do tipo). */
+function duracaoPadrao(tipo, cfg) {
+  if (cfg?.duracao) return String(cfg.duracao);
+  const opts = opcoesDe(tipo);
+  if (!opts.length) return String(tipo?.duracao_minutos || '');
+  const padrao = (tipo?.opcoes_duracao || []).find((o) => o?.padrao && Number(o.minutos) > 0);
+  const escolhida = padrao ? Number(padrao.minutos) : opts[0];
+  if (opts.length > 1) console.warn(`[FLOW-BOOKING] duração não fixada no bloco — usando ${escolhida}min`);
+  return String(escolhida);
+}
+
+/** Tipo: o do bloco ou, na falta, o único/reserva do calendário (com aviso no log). */
+async function resolverTipo(link, cfg) {
+  const doBloco = tipoDoBloco(cfg);
+  if (doBloco) return doBloco;
+  const page = await pageFor(link, { meta: {} }).catch(() => null);
+  const tipos = page?.tipos || [];
+  const escolhido = (tipos.length === 1 ? tipos[0] : null)
+    || tipos.find((t) => String(t.id) === String(cfg?.tipo_reserva_id || ''))
+    || tipos[0] || null;
+  if (!escolhido) return null;
+  if (tipos.length > 1) {
+    console.warn(`[FLOW-BOOKING] tipo do bloco não definido — usando ${escolhido.nome} (${escolhido.id})`);
+  }
+  return {
+    id: String(escolhido.id), nome: String(escolhido.nome || ''),
+    modo: escolhido.modo === 'cliente_escolhe' ? 'cliente_escolhe' : 'fixa',
+    opcoes_duracao: escolhido.opcoes_duracao || [],
+    duracao_minutos: Number(escolhido.duracao_minutos) || 0,
+  };
+}
+
+function confirmacaoData({ date, time, nome, note }, sel, error) {
+  const resumo = [sel?.label || '', sel?.duracao ? duracaoTexto(Number(sel.duracao)) : ''].filter(Boolean).join(' · ');
+  return {
+    date,
+    time,
+    resumo,
+    has_resumo: !!resumo,
+    summary: `${longLabel(date)}, às ${time}`,
+    who: nome ? `Agendando como ${nome}` : 'Confirme os dados abaixo',
+    // A observação digitada volta se a confirmação falhar
+    note_init: note || '',
+    has_error: !!error,
+    error: error || '',
+  };
+}
+
+/** Uma requisição do Flow do formulário → tela e dados da resposta. */
+async function formFlowStep({ action, screen, data, link, block, cfg, ctx, t0 }) {
+  const tipo = await resolverTipo(link, cfg);
+  const sel = { tipo: tipo?.id || '', duracao: duracaoPadrao(tipo, cfg), label: tipo?.nome || '' };
+  const contact = link?.form_snapshot?.contact || {};
+  const nome = String(data.contact_name || contact.nome || '');
+  const email = String(data.contact_email || contact.email || '');
+  const carry = { contact_name: nome, contact_email: email, tipo: sel.tipo, duracao: sel.duracao, tipo_label: sel.label };
+
+  // Respostas das telas do formulário que vêm ANTES do calendário (nome, e-mail…).
+  // O endpoint não guarda estado: elas viajam no payload e voltam em cada resposta,
+  // declaradas em `data` das telas do agendamento.
+  const CONTROL = new Set(['date_cal', 'date_list', 'date', 'time', 'note', 'from_screen']);
+  const carried = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (CONTROL.has(key)) continue;
+    if (Array.isArray(value)) carried[key] = value.map((v) => String(v));
+    else if (['string', 'number', 'boolean'].includes(typeof value)) carried[key] = String(value);
+  }
+
+  const calendario = async (error) => {
+    const days = await availabilityFor(link, ctx, sel);
+    return { screen: 'CALENDARIO', data: { ...carry, ...carried, ...dataScreenData(link, days, error || '', sel) } };
+  };
+  const horarios = async (date, error) => {
+    const slots = await slotsFor(link, date, ctx, sel);
+    record('HORARIO', 'live', Date.now() - t0, ctx.meta);
+    return { screen: 'HORARIOS', data: { ...carry, ...carried, ...horarioData(link, date, slots, error || '', sel) } };
+  };
+
+  // ── Abertura do formulário ──
+  if (action === 'init') {
+    if (screen === 'CALENDARIO') return calendario('');
+    // Ao voltar para os horários, a lista é recalculada
+    if (screen === 'HORARIOS' && data.date) return horarios(String(data.date), '');
+    // Tela comum do formulário: não há dado a carregar
+    return { screen, data: {} };
+  }
+
+  // ── Voltar ──
+  if (action === 'back') {
+    if (screen === 'CONFIRMACAO') return horarios(String(data.date || ''), '');
+    return calendario('');
+  }
+
+  // ── Tela do formulário → CALENDARIO (botão com data_exchange) ──
+  // A tela do calendário precisa de dados do servidor: o botão da tela anterior
+  // não avança sozinho, ele pede a tela montada. As respostas dessa tela chegam
+  // no payload e seguem viagem dentro de `carried`.
+  if (!BOOKING_SCREENS.has(screen)) {
+    record('FORMULARIO', 'live', Date.now() - t0, ctx.meta);
+    console.log(`[FLOW-BOOKING] formulário ${screen}→CALENDARIO token=${mask(link.token)} ${Date.now() - t0}ms`);
+    return calendario('');
+  }
+
+  // ── CALENDARIO → HORARIOS ──
+  if (screen === 'CALENDARIO') {
+    const date = String(data.date_list || data.date_cal || '');
+    if (!date) return calendario('Escolha uma data para continuar.');
+    const slots = await slotsFor(link, date, ctx, sel);
+    if (!slots.length) return calendario('Esse dia não tem mais horário livre. Escolha outro.');
+    record('HORARIO', 'live', Date.now() - t0, ctx.meta);
+    console.log(`[FLOW-BOOKING] formulário CALENDARIO→HORARIOS token=${mask(link.token)} date=${date} slots=${slots.length} ${Date.now() - t0}ms`);
+    return { screen: 'HORARIOS', data: { ...carry, ...carried, ...horarioData(link, date, slots, '', sel) } };
+  }
+
+  // ── HORARIOS → CONFIRMACAO ──
+  if (screen === 'HORARIOS') {
+    const date = String(data.date || '');
+    const time = String(data.time || '');
+    const slots = await slotsFor(link, date, ctx, sel);
+    if (!time || !slots.includes(time)) return horarios(date, 'Escolha um horário para continuar.');
+    return { screen: 'CONFIRMACAO', data: { ...carry, ...carried, ...confirmacaoData({ date, time, nome }, sel) } };
+  }
+
+  // ── CONFIRMACAO → agendamento criado ──
+  if (screen === 'CONFIRMACAO') {
+    const date = String(data.date || '');
+    const time = String(data.time || '');
+    const note = String(data.note || '');
+    // Respostas das telas anteriores do formulário + nome/e-mail do contato
+    const fields = { ...carried };
+    if (nome) fields.nome = nome;
+    if (email) fields.email = email;
+    if (note) fields.note = note;
+    const submitted = await submitAnswers(link, block.id, {
+      date, time, note, tipoId: sel.tipo, duracao: sel.duracao, fields,
+      contactName: nome, contactEmail: email,
+    });
+    record('DADOS', 'live', Date.now() - t0, { ...ctx.meta, pool: ctx.meta?.pool });
+
+    if (!submitted.ok) {
+      const reason = String(submitted.error || '');
+      console.warn(`[FLOW-BOOKING] confirmação recusada token=${mask(link.token)} motivo=${reason}`);
+      // Horário ocupado: volta para a lista atualizada, sem encerrar o formulário
+      if (reason === 'no_slot') return horarios(date, 'Esse horário acabou de ser reservado. Escolha outro.');
+      const motivo = reason === 'used'
+        ? 'Este agendamento já foi concluído.'
+        : 'Não conseguimos confirmar agora. Tente novamente em instantes.';
+      return { screen: 'CONFIRMACAO', data: { ...carry, ...carried, ...confirmacaoData({ date, time, nome, note }, sel, motivo) } };
+    }
+
+    console.log(`[FLOW-BOOKING] agendamento confirmado token=${mask(link.token)} ${date} ${time} ${Date.now() - t0}ms`);
+    return {
+      screen: 'SUCESSO',
+      data: {
+        confirmacao: `${longLabel(date)}, às ${time}. Enviamos os detalhes aqui no WhatsApp.`,
+        // Conclui o Flow e faz a Meta enviar o nfm_reply com este flow_token
+        extension_message_response: { params: { flow_token: link.token } },
+      },
+    };
+  }
+
+  return calendario(MSG_ERRO);
 }
 
 // ── rota ──
@@ -318,88 +604,182 @@ async function handleBookingFlow(req, res, url, pool) {
       return reply(errorScreen('Este agendamento não está configurado. Fale com a empresa pelo WhatsApp.'));
     }
 
-    // ── INIT: uma chamada de disponibilidade para o período inteiro ──
+    const cfg = block.booking || {};
+    const tipoBloco = tipoDoBloco(cfg);
+    // Tipo e duração viajam entre as telas (o endpoint não guarda estado)
+    const selDe = (d) => ({
+      tipo: String(d?.tipo || tipoBloco?.id || ''),
+      duracao: String(d?.duracao || cfg.duracao || ''),
+      label: String(d?.tipo_label || tipoBloco?.nome || ''),
+    });
+
+    // ── Flow gerado pelo formulário: telas do calendário ──
+    // Quem chega com as telas antigas (TIPO/DURACAO/DATA/HORARIO/DADOS) segue no
+    // fluxo de baixo, sem nenhuma mudança — inclusive formulários já abertos.
+    if (!LEGACY_SCREENS.has(screen)) {
+      return reply(await formFlowStep({ action, screen, data, link, block, cfg, ctx, t0 }));
+    }
+
+    // ── INIT: primeira tela (tipo → duração → data) ou recarga da tela de horários ──
     if (action === 'init') {
-      const days = await availabilityFor(link, ctx);
-      console.log(`[FLOW-BOOKING] INIT token=${mask(token)} conn=${connectionId.slice(0, 8)}… ${Date.now() - t0}ms`);
-      return reply({ screen: 'DATA', data: dataScreenData(link, days) });
+      // refresh_on_back: ao voltar para os horários, a lista é recalculada
+      if (screen === 'HORARIO' && data.date) {
+        const sel = selDe(data);
+        const slots = await slotsFor(link, String(data.date), ctx, sel);
+        return reply({ screen: 'HORARIO', data: horarioData(link, String(data.date), slots, '', sel) });
+      }
+      let primeiro;
+      if (tipoBloco) {
+        const sel = { tipo: tipoBloco.id, duracao: String(cfg.duracao || ''), label: tipoBloco.nome };
+        // DURAÇÃO só quando o tipo deixa escolher e há mais de uma opção
+        primeiro = !sel.duracao && tipoBloco.modo === 'cliente_escolhe' && opcoesDe(tipoBloco).length > 1
+          ? { screen: 'DURACAO', data: duracaoScreenData(tipoBloco) }
+          : { screen: 'DATA', data: dataScreenData(link, await availabilityFor(link, ctx, sel), '', sel) };
+      } else {
+        const page = await pageFor(link, ctx);
+        const tipos = page?.tipos || [];
+        if (tipos.length === 1) {
+          // Um único tipo no calendário: usa direto, sem tela de escolha
+          const only = tipos[0];
+          const sel = { tipo: String(only.id), duracao: String(cfg.duracao || ''), label: String(only.nome || '') };
+          primeiro = !sel.duracao && only.modo === 'cliente_escolhe' && opcoesDe(only).length > 1
+            ? { screen: 'DURACAO', data: duracaoScreenData(only) }
+            : { screen: 'DATA', data: dataScreenData(link, await availabilityFor(link, ctx, sel), '', sel) };
+        } else {
+          primeiro = tipos.length
+            ? { screen: 'TIPO', data: tipoScreenData(tipos) }
+            : { screen: 'DATA', data: dataScreenData(link, await availabilityFor(link, ctx, {}), '', {}) };
+        }
+      }
+      console.log(`[FLOW-BOOKING] INIT token=${mask(token)} conn=${connectionId.slice(0, 8)}… tela=${primeiro.screen} ${Date.now() - t0}ms`);
+      return reply(primeiro);
     }
 
     // ── Voltar: devolve a tela anterior ──
     if (action === 'back') {
-      if (screen === 'HORARIO' || screen === 'DADOS') {
-        const date = String(data.date || '');
-        if (screen === 'DADOS' && date) {
-          const slots = await slotsFor(link, date, ctx);
-          return reply({ screen: 'HORARIO', data: horarioData(link, date, slots) });
-        }
-        const days = await availabilityFor(link, ctx);
-        return reply({ screen: 'DATA', data: dataScreenData(link, days) });
+      const sel = selDe(data);
+      const date = String(data.date || '');
+      if (screen === 'DADOS' && date) {
+        const slots = await slotsFor(link, date, ctx, sel);
+        return reply({ screen: 'HORARIO', data: horarioData(link, date, slots, '', sel) });
       }
-      const days = await availabilityFor(link, ctx);
-      return reply({ screen: 'DATA', data: dataScreenData(link, days) });
+      if (screen === 'DURACAO' && !tipoBloco) {
+        const page = await pageFor(link, ctx);
+        const tipos = page?.tipos || [];
+        if (tipos.length > 1) return reply({ screen: 'TIPO', data: tipoScreenData(tipos) });
+      }
+      if (screen === 'DATA' && !tipoBloco) {
+        const page = await pageFor(link, ctx);
+        const tipos = page?.tipos || [];
+        if (tipos.length > 1) return reply({ screen: 'TIPO', data: tipoScreenData(tipos) });
+      }
+      const days = await availabilityFor(link, ctx, sel);
+      return reply({ screen: 'DATA', data: dataScreenData(link, days, '', sel) });
+    }
+
+    // ── TIPO → DURACAO (só se o tipo permitir escolha) → DATA ──
+    if (screen === 'TIPO') {
+      const escolhido = await tipoDaTela(link, ctx, data.tipo);
+      if (!escolhido) {
+        const page = await pageFor(link, ctx);
+        return reply({ screen: 'TIPO', data: tipoScreenData(page?.tipos || [], 'Escolha o tipo de agendamento para continuar.') });
+      }
+      if (escolhido.modo === 'cliente_escolhe' && opcoesDe(escolhido).length > 1) {
+        return reply({ screen: 'DURACAO', data: duracaoScreenData(escolhido) });
+      }
+      const sel = { tipo: escolhido.id, duracao: '', label: escolhido.nome };
+      const days = await availabilityFor(link, ctx, sel);
+      return reply({ screen: 'DATA', data: dataScreenData(link, days, '', sel) });
+    }
+
+    // ── DURACAO → DATA ──
+    if (screen === 'DURACAO') {
+      const tipo = tipoBloco || await tipoDaTela(link, ctx, data.tipo);
+      const minutos = Number(String(data.duracao || ''));
+      if (!tipo || !opcoesDe(tipo).includes(minutos)) {
+        return reply({ screen: 'DURACAO', data: duracaoScreenData(tipo, 'Escolha a duração para continuar.') });
+      }
+      const sel = { tipo: tipo.id, duracao: String(minutos), label: tipo.nome };
+      const days = await availabilityFor(link, ctx, sel);
+      return reply({ screen: 'DATA', data: dataScreenData(link, days, '', sel) });
     }
 
     // ── DATA → HORARIO ──
     if (screen === 'DATA') {
+      const sel = selDe(data);
       const date = String(data.date_list || data.date_cal || '');
       if (!date) {
-        const days = await availabilityFor(link, ctx);
-        return reply({ screen: 'DATA', data: dataScreenData(link, days, 'Escolha uma data para continuar.') });
+        const days = await availabilityFor(link, ctx, sel);
+        return reply({ screen: 'DATA', data: dataScreenData(link, days, 'Escolha uma data para continuar.', sel) });
       }
-      const slots = await slotsFor(link, date, ctx);
+      const slots = await slotsFor(link, date, ctx, sel);
       if (!slots.length) {
-        const days = await availabilityFor(link, ctx);
-        return reply({ screen: 'DATA', data: dataScreenData(link, days, 'Esse dia não tem mais horário livre. Escolha outro.') });
+        const days = await availabilityFor(link, ctx, sel);
+        return reply({ screen: 'DATA', data: dataScreenData(link, days, 'Esse dia não tem mais horário livre. Escolha outro.', sel) });
       }
       console.log(`[FLOW-BOOKING] DATA→HORARIO token=${mask(token)} date=${date} slots=${slots.length} ${Date.now() - t0}ms`);
-      return reply({ screen: 'HORARIO', data: horarioData(link, date, slots) });
+      return reply({ screen: 'HORARIO', data: horarioData(link, date, slots, '', sel) });
     }
 
     // ── HORARIO → DADOS ──
     if (screen === 'HORARIO') {
+      const sel = selDe(data);
       const date = String(data.date || '');
       const time = String(data.time || '');
-      const slots = await slotsFor(link, date, ctx);
+      const slots = await slotsFor(link, date, ctx, sel);
       if (!time || !slots.includes(time)) {
-        return reply({ screen: 'HORARIO', data: horarioData(link, date, slots, 'Escolha um horário para continuar.') });
+        return reply({ screen: 'HORARIO', data: horarioData(link, date, slots, 'Escolha um horário para continuar.', sel) });
       }
-      return reply({ screen: 'DADOS', data: dadosData(link, { date, time, nome: link?.form_snapshot?.contact?.nome || '' }) });
+      return reply({ screen: 'DADOS', data: dadosData(link, { date, time, sel }) });
     }
 
     // ── DADOS → confirma (formSubmitted) ──
     if (screen === 'DADOS') {
+      const sel = selDe(data);
       const date = String(data.date || '');
       const time = String(data.time || '');
-      const nome = String(data.nome || '').trim();
-      const note = String(data.note || '').trim();
-      if (!nome) {
-        return reply({ screen: 'DADOS', data: dadosData(link, { date, time, nome }, 'Informe seu nome para confirmar.') });
+      // Campos configurados no bloco (nome, e-mail, observação…)
+      const campos = bookingFields(block);
+      const values = {};
+      for (const f of campos) values[f.name] = String(data[f.name] ?? '').trim();
+      const faltando = campos.find((f) => f.required && !values[f.name]);
+      if (faltando) {
+        return reply({
+          screen: 'DADOS',
+          data: dadosData(link, { date, time, values, sel }, `Informe ${faltando.label.toLowerCase()} para confirmar.`),
+        });
       }
-      const submitted = await submitAnswers(link, block.id, { date, time, note });
+      const note = values.note || '';
+      const submitted = await submitAnswers(link, block.id, {
+        date, time, note, tipoId: sel.tipo, duracao: sel.duracao, fields: values,
+      });
       const took = Date.now() - t0;
       record('DADOS', 'live', took, { ...ctx.meta, pool });
 
       if (!submitted.ok) {
         const reason = String(submitted.error || '');
         console.warn(`[FLOW-BOOKING] confirmação recusada token=${mask(token)} motivo=${reason}`);
+        // Horário ocupado: volta para a lista de horários atualizada, sem encerrar o formulário
         if (reason === 'no_slot') {
-          const slots = await slotsFor(link, date, ctx);
+          const slots = await slotsFor(link, date, ctx, sel);
           return reply({
             screen: 'HORARIO',
-            data: horarioData(link, date, slots, 'Esse horário acabou de ser reservado, escolha outro.'),
+            data: horarioData(link, date, slots, 'Esse horário acabou de ser reservado. Escolha outro.', sel),
           });
+        }
+        if (reason === 'system') {
+          return reply(errorScreen('Não conseguimos concluir agora. Vamos continuar o atendimento pelo WhatsApp.'));
         }
         if (reason === 'unavailable') {
           return reply({
             screen: 'DADOS',
-            data: dadosData(link, { date, time, nome }, 'Não conseguimos confirmar agora. Tente novamente em instantes.'),
+            data: dadosData(link, { date, time, values, sel }, 'Não conseguimos confirmar agora. Tente novamente em instantes.'),
           });
         }
         if (reason === 'used') {
           return reply(errorScreen('Este agendamento já foi concluído.'));
         }
-        return reply({ screen: 'DADOS', data: dadosData(link, { date, time, nome }, MSG_ERRO) });
+        return reply({ screen: 'DADOS', data: dadosData(link, { date, time, values, sel }, MSG_ERRO) });
       }
 
       console.log(`[FLOW-BOOKING] agendamento confirmado token=${mask(token)} ${date} ${time} ${took}ms`);
@@ -407,6 +787,8 @@ async function handleBookingFlow(req, res, url, pool) {
         screen: 'SUCCESS',
         data: {
           confirmacao: `${longLabel(date)}, às ${time}. Enviamos os detalhes aqui no WhatsApp.`,
+          // Conclui o Flow e faz a Meta enviar o nfm_reply com este flow_token
+          extension_message_response: { params: { flow_token: token } },
         },
       });
     }

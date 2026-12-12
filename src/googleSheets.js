@@ -51,7 +51,22 @@ async function api(token, path, method = 'GET', body) {
 }
 
 const range = (sheet, r) => encodeURIComponent(`${sheet}!${r}`);
-const headersOf = async (t, id, sheet) => (await api(t, `${id}/values/${range(sheet, '1:1')}`)).values?.[0] || [];
+// Cabeçalho real da aba: sem espaços sobrando, sem repetidos e sem células vazias.
+const cleanHeaders = (h) => {
+  const seen = new Set();
+  return (h || []).map((x) => String(x ?? '').trim()).filter((x) => x && !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase()));
+};
+// Valores na ordem do cabeçalho (casa o nome sem diferenciar maiúsculas).
+// Mapear uma coluna que já existe usa essa coluna — nada é escrito além das colunas do cabeçalho.
+const valuesFor = (headers, mapping) => {
+  const by = {};
+  for (const [k, v] of Object.entries(mapping || {})) by[String(k).trim().toLowerCase()] = v;
+  return headers.map((h) => {
+    const v = by[h.toLowerCase()];
+    return v === undefined || v === null ? '' : String(v);
+  });
+};
+const headersOf = async (t, id, sheet) => cleanHeaders((await api(t, `${id}/values/${range(sheet, '1:1')}`)).values?.[0] || []);
 const append = (t, id, sheet, values) => api(t, `${id}/values/${range(sheet, 'A1')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, 'POST', { values: [values] });
 const updateRow = (t, id, sheet, row, values) => api(t, `${id}/values/${range(sheet, `A${row}:${col(values.length)}${row}`)}?valueInputOption=USER_ENTERED`, 'PUT', { values: [values] });
 
@@ -72,20 +87,26 @@ async function operate(t, p) {
   const { operation: op, spreadsheet_id: id, sheet_name: sheet, mappings, columns_to_update: upd, on_not_found: notFound, multiple_matches: multi } = p;
   if (op === 'insert') {
     const headers = await headersOf(t, id, sheet);
-    return { rows_affected: 1, data: await append(t, id, sheet, headers.map((c) => mappings?.[c] || '')) };
+    return { rows_affected: 1, data: await append(t, id, sheet, valuesFor(headers, mappings)) };
   }
   const { matches, headers } = await findRows(t, id, sheet, p.search_column, p.search_value || '');
   if (op === 'update') {
     if (!matches.length) {
       if (notFound === 'create') {
-        await append(t, id, sheet, headers.map((c) => (upd && upd[c] !== undefined && upd[c] !== '' ? upd[c] : mappings?.[c] || '')));
+        const merged = { ...(mappings || {}) };
+        for (const [k, v] of Object.entries(upd || {})) if (v !== undefined && v !== '') merged[k] = v;
+        await append(t, id, sheet, valuesFor(headers, merged));
         return { rows_affected: 1, data: { upserted: true } };
       }
       if (notFound === 'fail') throw new Error('Linha não encontrada');
       return { rows_affected: 0, data: null };
     }
     const rows = multi === 'all' ? matches : [matches[0]];
-    for (const m of rows) await updateRow(t, id, sheet, m.rowNumber, headers.map((c) => (upd && upd[c] !== undefined ? upd[c] : m.data[c])));
+    for (const m of rows) {
+      const merged = { ...(m.data || {}) };
+      for (const [k, v] of Object.entries(upd || {})) if (v !== undefined) merged[k] = v;
+      await updateRow(t, id, sheet, m.rowNumber, valuesFor(headers, merged));
+    }
     return { rows_affected: rows.length, data: rows };
   }
   if (op === 'read') {

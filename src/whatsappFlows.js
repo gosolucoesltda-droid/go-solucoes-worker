@@ -6,16 +6,31 @@
 // - Prepara o Flow de agendamento (endpoint) e a chave de criptografia por número
 // ═══════════════════════════════════════════════════════════
 const crypto = require('crypto');
+const { formNextTarget } = require('./formRoutes');
 const { loadCreds } = require('./botSettings');
-const { ensureBookingFlow, bookingStatus, rotateAll, publicKeyPem, keyFingerprint, isEphemeral, hasKey, NO_KEY_MESSAGE } = require('./bookingFlowSetup');
+const { ensureBookingFlow, publishBookingFlow, bookingStatus, rotateAll, registerKey, publicKeyPem, keyFingerprint, isEphemeral, hasKey, NO_KEY_MESSAGE, friendly } = require('./bookingFlowSetup');
 const {
-  graph, createFlow, uploadFlowJson, getFlow, publishFlow, deprecateFlow, deleteFlow, listMetaFlows,
+  graph, createFlow, updateFlow, uploadFlowJson, getFlow, publishFlow, deprecateFlow, deleteFlow, listMetaFlows,
 } = require('./flowGraph');
 
 const APP_URL = process.env.APP_URL || 'https://gocrm.base44.app';
 const WORKER_SECRET = process.env.WORKER_SECRET;
 const PILOT_IDS = (process.env.RAILWAY_ENGINE_PHONE_IDS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
+
+/**
+ * Marca em qual etapa da publicação a falha aconteceu (criar / enviar asset /
+ * validar / publicar / updateFlow / registrar endpoint). O editor mostra isso
+ * junto com a mensagem e os detalhes técnicos.
+ */
+async function step(name, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (!e.stage) e.stage = name;
+    throw e;
+  }
+}
 
 const nextOf = (n) => n?.next_node_id ?? n?.data?.next_node_id ?? n?.config?.next_node_id ?? null;
 const newId = () => crypto.randomBytes(12).toString('hex');
@@ -30,12 +45,157 @@ function isPilot(phoneNumberId) {
   return !!phoneNumberId && (PILOT_IDS.includes('*') || PILOT_IDS.includes(phoneNumberId));
 }
 
-// Endereço público do próprio worker (para o endpoint do Flow de agendamento).
+// Domínio próprio do worker — o mesmo usado pelas integrações de pagamento (api.gocrm.pro).
+const WORKER_PUBLIC_BASE = 'https://api.gocrm.pro';
+
+// Endereço público do próprio worker (base do endpoint do Flow de agendamento).
+// Ordem: FLOW_BOOKING_ENDPOINT_BASE → WORKER_PUBLIC_URL → domínio próprio do worker.
+// Nunca usa o domínio interno do Railway, que a Meta não alcança.
 function endpointBase() {
-  const explicit = (process.env.FLOW_BOOKING_ENDPOINT_BASE || '').replace(/\/+$/, '');
+  const explicit = (process.env.FLOW_BOOKING_ENDPOINT_BASE || '').trim().replace(/\/+$/, '');
   if (explicit) return explicit;
-  const domain = (process.env.RAILWAY_PUBLIC_DOMAIN || '').replace(/\/+$/, '');
-  return domain ? `https://${domain}` : '';
+  const own = (process.env.WORKER_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  return own || WORKER_PUBLIC_BASE;
+}
+
+// ── Flow com endpoint (agendamento dentro do formulário) ──
+// Detecta pela configuração do bloco (booking) ou pelo próprio JSON gerado
+// (data_api_version): esses Flows não podem ser validados/publicados sem endpoint_uri.
+function flowWithEndpoint(body, flowJson) {
+  if (body?.booking) return true;
+  try {
+    const json = typeof flowJson === 'string' ? JSON.parse(flowJson) : flowJson;
+    return !!json?.data_api_version;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * De onde vem o endpoint_uri do Flow de agendamento.
+ * 1º o Flow de agendamento PUBLICADO desta conexão (o modelo antigo que funciona hoje);
+ * 2º o Flow anterior informado, somente se estiver publicado;
+ * 3º o endpoint já salvo para esta conexão;
+ * 4º a URL do próprio worker (api.gocrm.pro/flows/booking).
+ * Rascunho nunca é aceito: todos estão com endpoint_uri null. A origem do valor
+ * vai para o log e para a trilha da publicação.
+ */
+async function resolveEndpointUri(pool, creds, { connectionId, endpointBase, previousFlowId }) {
+  const candidatos = [];
+
+  // Flow de agendamento registrado para a conexão (o que está publicado e funcionando)
+  const registrado = await pool.query(
+    `select meta_flow_id from whatsapp_flow_endpoint
+      where connection_id = $1 and meta_flow_id is not null limit 1`, [connectionId],
+  ).catch(() => ({ rows: [] }));
+  if (registrado.rows[0]?.meta_flow_id) {
+    candidatos.push({ id: registrado.rows[0].meta_flow_id, origem: 'flow_agendamento_publicado' });
+  }
+
+  // Flows de agendamento PUBLICADOS desta conexão (mais recentes primeiro)
+  const booking = await pool.query(
+    `select meta_flow_id from whatsapp_flow_forms
+      where connection_id = $1 and kind = 'booking' and meta_flow_id is not null
+        and lower(coalesce(status, '')) = 'published'
+      order by updated_at desc limit 3`, [connectionId],
+  ).catch(() => ({ rows: [] }));
+  for (const r of booking.rows) {
+    if (r.meta_flow_id) candidatos.push({ id: r.meta_flow_id, origem: 'flow_agendamento_publicado' });
+  }
+
+  // O Flow anterior só serve se estiver publicado — rascunho não tem endpoint válido.
+  if (previousFlowId) candidatos.push({ id: previousFlowId, origem: 'flow_anterior' });
+
+  const vistos = new Set();
+  for (const { id, origem } of candidatos) {
+    if (vistos.has(id)) continue;
+    vistos.add(id);
+    const d = await getFlow(creds, id).catch(() => null);
+    const publicado = String(d?.status || '').toUpperCase() === 'PUBLISHED';
+    if (d?.endpoint_uri && publicado) {
+      console.log(`[FLOW API] endpoint_uri origem=${origem} flow=${id} uri=${d.endpoint_uri}`);
+      return { uri: d.endpoint_uri, origem, flowId: id };
+    }
+    if (d?.endpoint_uri) {
+      console.log(`[FLOW API] endpoint_uri ignorado (flow ${id} status=${d.status || '-'}, não publicado)`);
+    }
+  }
+
+  const salvo = await pool.query(
+    `select endpoint_uri from whatsapp_flow_endpoint where connection_id = $1 and endpoint_uri is not null limit 1`,
+    [connectionId],
+  ).catch(() => ({ rows: [] }));
+  if (salvo.rows[0]?.endpoint_uri) {
+    console.log(`[FLOW API] endpoint_uri origem=endpoint_salvo uri=${salvo.rows[0].endpoint_uri}`);
+    return { uri: salvo.rows[0].endpoint_uri, origem: 'endpoint_salvo', flowId: null };
+  }
+
+  const uri = `${String(endpointBase).replace(/\/+$/, '')}/flows/booking?c=${encodeURIComponent(connectionId)}`;
+  console.log(`[FLOW API] endpoint_uri origem=worker uri=${uri} (nenhum Flow publicado com endpoint)`);
+  return { uri, origem: 'worker', flowId: null };
+}
+
+// Impedimentos para publicar: endpoint vazio ou health_status com erro.
+function endpointBlockers(details) {
+  const out = [];
+  if (!details?.endpoint_uri) {
+    out.push('A Meta não confirmou o endpoint do Flow (endpoint_uri vazio). Confira a URL pública do servidor de agendamento no Railway.');
+  }
+  const canSend = details?.health_status?.can_send_message;
+  if (canSend && String(canSend).toUpperCase() !== 'AVAILABLE') {
+    out.push(`A Meta marcou o Flow com health_status "${canSend}".`);
+  }
+  return out;
+}
+
+// O que a própria Meta diz sobre o endpoint (health_status.entities[].errors).
+// É o sinal mais confiável: 131000 = "Antes de enviar ou publicar um flow, defina o URI do endpoint".
+function metaEndpointErrors(details) {
+  return (details?.health_status?.entities || [])
+    .flatMap((e) => e.errors || [])
+    .filter((e) => /endpoint_uri/i.test(String(e.error_description || e.possible_solution || '')))
+    .map((e) => ({ code: e.error_code ?? null, message: e.error_description || null }));
+}
+const needsEndpoint = (details) => metaEndpointErrors(details).length > 0;
+
+/**
+ * Garante o endpoint_uri ANTES de publicar.
+ * Sempre lê GET /{FLOW_ID}?fields=endpoint_uri (o valor lido vai para o log);
+ * se vier vazio, grava com updateFlow e lê de novo. Só devolve ok com o valor
+ * confirmado pela Meta — sem isso o publish não é chamado (139002 / 131000).
+ */
+async function ensureEndpointUri(pool, { companyId, connectionId, creds, metaFlowId, endpointBase, previousFlowId, mark }) {
+  const ler = () => step('validar', () => getFlow(creds, metaFlowId));
+  let details = await ler();
+  mark('configurar endpoint', { meta_flow_id: metaFlowId, endpoint_uri_lido: details?.endpoint_uri || null });
+  if (details?.endpoint_uri) return { ok: true, details, endpoint_uri: details.endpoint_uri };
+
+  const resolvido = await step('configurar endpoint', () => resolveEndpointUri(pool, creds, {
+    connectionId, endpointBase, previousFlowId,
+  }));
+  const endpointUri = resolvido.uri;
+  mark('configurar endpoint', { endpoint_uri_resolvido: endpointUri, endpoint_uri_origem: resolvido.origem });
+  const key = await step('registrar endpoint', () => registerKey(pool, { companyId, connectionId, creds }));
+  if (!key.ok) return { ok: false, details, endpoint_uri: null, tentado: endpointUri, error: key.error };
+
+  let resposta = null;
+  try {
+    resposta = await step('configurar endpoint', () => updateFlow(creds, metaFlowId, { endpoint_uri: endpointUri }));
+    mark('configurar endpoint', { endpoint_uri_enviado: endpointUri, meta_resposta: resposta });
+  } catch (e) {
+    mark('configurar endpoint', { endpoint_uri_enviado: endpointUri, meta_resposta: e.meta || { message: e.message } });
+    return { ok: false, details, endpoint_uri: null, tentado: endpointUri, error: friendly(e.message), meta_error: e.meta || null };
+  }
+
+  details = await ler();
+  mark('configurar endpoint', {
+    endpoint_uri_confirmado: details?.endpoint_uri || null,
+    health: details?.health_status?.can_send_message || null,
+  });
+  if (!details?.endpoint_uri) {
+    return { ok: false, details, endpoint_uri: null, tentado: endpointUri, error: 'endpoint_uri não configurado', meta_error: null };
+  }
+  return { ok: true, details, endpoint_uri: details.endpoint_uri };
 }
 
 // ── Token do formulário: identifica conexão e contato na volta do webhook ──
@@ -191,19 +351,8 @@ async function handleBookingFlowReply(ev, pool, contact, msg) {
     return true;
   }
 
-  // A resposta devolve os dados ao fluxo e só depois a saída é executada.
-  const res = await fetch(`${APP_URL}/functions/formPageApi`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'resume', token, response }),
-    signal: AbortSignal.timeout(9000),
-  }).catch(() => null);
-  const out = await res?.json().catch(() => null);
-  const state = out?.ok === false ? (out.error || 'falhou')
-    : out?.resumed ? `resposta devolvida ao fluxo (via ${out.by || 'nfm_reply'})`
-    : out?.reason === 'already_resumed' ? `já retomado por ${out.by || 'outro caminho'} — ignorado`
-    : (out?.reason || 'sem execução');
-  console.log(`[FLOW] id=${ev.id} agendamento ${date} ${time} → ${state}`);
+  // Só registra: a retomada já aconteceu quando o formulário foi confirmado.
+  console.log(`[FLOW] id=${ev.id} agendamento ${date} ${time} registrado (retomada feita na confirmação)`);
   return true;
 }
 
@@ -262,14 +411,19 @@ async function handleFlowReply(ev, pool, contact, msg, { tryFast, claim }) {
 
   const node = (ex.nodes || []).find((n) => n.id === ex.current_node_id);
   try {
-    const saved = await saveContactFields(pool, contact, response, wc.fields);
+    // Erro ao gravar a resposta: segue pela saída "Erro" (ou "Próximo passo") com o motivo em {{form.erro}}
+    let saved = [];
+    let erro = null;
+    try { saved = await saveContactFields(pool, contact, response, wc.fields); }
+    catch (e) { erro = `Erro ao gravar a resposta: ${e.message}`; console.error(`[FLOW] exec=${ex.id} ${erro}`); }
     const collected = { ...(ctx.collected || {}) };
     for (const { key, value } of saved) collected[key] = String(value);
+    if (erro) collected['form.erro'] = erro;
     Object.assign(ctx, {
       last_reply: 'formulário respondido', ultima_resposta: 'formulário respondido', last_message_type: 'flow_reply',
       whatsapp_window_open: true, collected, _form_response: response, _form_token: nfm.flow_token,
     });
-    const next = wc.next_node_id || nextOf(node);
+    const next = formNextTarget(wc, { error: !!erro }) || (erro ? null : nextOf(node));
     for (const k of ['_wait_type', '_wait_config', '_wait_node_id', '_wait_timeout_at', '_ai_responded']) delete ctx[k];
     await pool.query(`update whatsapp_flow_responses set status = 'resumed' where wamid = $1`, [msg.raw.id]);
 
@@ -300,6 +454,12 @@ async function handleFlowReply(ev, pool, contact, msg, { tryFast, claim }) {
 // ── API usada pela função Base44 (editor): criar / validar / publicar / listar ──
 async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
   const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  // Trilha de etapas desta chamada: vai no log e nos detalhes técnicos do erro.
+  const trace = [];
+  const mark = (etapa, dados = {}) => {
+    trace.push({ etapa, quando: new Date().toISOString(), ...dados });
+    console.log(`[FLOW API][trace] ${etapa} ${JSON.stringify(dados)}`);
+  };
   if ((req.headers.authorization || '') !== `Bearer ${WORKER_SECRET}`) return send(401, { ok: false, error: 'Unauthorized' });
 
   const chunks = [];
@@ -327,6 +487,13 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
     const creds = await credsFor(pool, companyId, connectionId, setBotSettingsPool);
     const base = { company_id: companyId, connection_id: connectionId, phone_number_id: creds.phone_number_id, waba_id: creds.waba_id };
 
+    // Log da publicação: registra o MESMO erro que o editor mostrou (etapa + respostas).
+    if (action === 'logError') {
+      const e = body.publish_error || {};
+      console.error(`[FLOW API][publicação] etapa=${e.stage || '-'} msg=${e.message || '-'} detalhe=${JSON.stringify(e.technical || {}).slice(0, 1500)}`);
+      return send(200, { ok: true });
+    }
+
     // Status do agendamento no WhatsApp (painel do nó) — não publica nada.
     if (action === 'bookingStatus') {
       const status = await bookingStatus(pool, { companyId, connectionId, creds });
@@ -339,6 +506,19 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
       if (!endpoint) return send(200, { ok: false, error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)' });
       const result = await ensureBookingFlow(pool, {
         companyId, connectionId, creds, endpointBase: endpoint, logoUrl: body.logo_url || '',
+      });
+      return send(200, { ...result, ...base });
+    }
+
+    // Publica o Flow do bloco de agendamento a partir da configuração atual do bloco
+    // (cria → valida → publica → descontinua o anterior). Hash igual = nada é criado.
+    if (action === 'bookingPublish') {
+      const endpoint = endpointBase();
+      if (!endpoint) return send(200, { ok: false, error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)' });
+      const result = await publishBookingFlow(pool, {
+        companyId, connectionId, creds, endpointBase: endpoint,
+        spec: body.spec || {}, previous: body.previous || {},
+        base44FlowId: body.base44_flow_id || null, nodeId: body.node_id || null, blockId: body.block_id || null,
       });
       return send(200, { ...result, ...base });
     }
@@ -356,17 +536,86 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
 
     if (action === 'create' || action === 'validate') {
       const existing = await findForm(pool, companyId, connectionId, { formId: body.form_id, metaFlowId: body.meta_flow_id });
-      const flowJson = typeof body.flow_json === 'string' ? body.flow_json : body.flow_json;
-      let metaFlowId = body.meta_flow_id || existing?.meta_flow_id || null;
-      if (!metaFlowId) {
-        const created = await createFlow(creds, { name: body.name || 'Formulário', categories: body.categories || ['OTHER'], flow_json: flowJson });
-        metaFlowId = created.id;
-      } else if (flowJson) {
-        await uploadFlowJson(creds, metaFlowId, flowJson);
+      const flowJson = body.flow_json;
+      let withEndpoint = flowWithEndpoint(body, flowJson);
+
+      // 0) Flow com agendamento: a MESMA chave pública já registrada no número e o
+      //    MESMO endpoint do Flow anterior (nunca inventa outro endereço).
+      const endpointBaseUrl = endpointBase();
+      let endpointUri = null;
+      if (withEndpoint) {
+        if (!endpointBaseUrl) return send(200, { ok: false, stage: 'configurar endpoint', error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)', trace });
+        const key = await step('registrar endpoint', () => registerKey(pool, { companyId, connectionId, creds }));
+        if (!key.ok) return send(200, { ok: false, stage: 'registrar endpoint', error: key.error, trace });
+        const resolvido = await step('configurar endpoint', () => resolveEndpointUri(pool, creds, {
+          connectionId, endpointBase: endpointBaseUrl,
+          previousFlowId: body.meta_flow_id || existing?.meta_flow_id || null,
+        }));
+        endpointUri = resolvido.uri;
+        mark('configurar endpoint', { endpoint_uri_resolvido: endpointUri, endpoint_uri_origem: resolvido.origem });
       }
-      const details = await getFlow(creds, metaFlowId);
+
+      // Rascunho já criado por este formulário é reaproveitado — nunca cria outro DRAFT.
+      const draft = existing?.meta_flow_id && !['published', 'deprecated'].includes(String(existing.status || '').toLowerCase())
+        ? existing.meta_flow_id
+        : null;
+      let metaFlowId = draft || body.meta_flow_id || existing?.meta_flow_id || null;
+      let formId = existing?.id || null;
+
+      // 1) Criar o Flow já com endpoint_uri · 2) enviar o JSON (asset)
+      if (!metaFlowId) {
+        const created = await step('criar', () => createFlow(creds, {
+          name: body.name || 'Formulário', categories: body.categories || ['OTHER'], flow_json: flowJson,
+          endpoint_uri: endpointUri || undefined,
+        }));
+        metaFlowId = created.id;
+        mark('criar', { meta_flow_id: metaFlowId, endpoint_uri: endpointUri || null });
+        // Guarda o rascunho JÁ: se uma etapa seguinte falhar, a próxima tentativa
+        // continua neste mesmo Flow (e o editor consegue limpá-lo depois).
+        formId = await saveForm(pool, {
+          id: formId, ...base, base44_flow_id: body.base44_flow_id || existing?.base44_flow_id || null,
+          meta_flow_id: metaFlowId, name: body.name || created.name || existing?.name || 'Formulário',
+          categories: body.categories || ['OTHER'], status: 'draft',
+          screens: body.screens || existing?.screens || null, flow_json: flowJson || null,
+        });
+        console.log(`[FLOW API] rascunho meta=${metaFlowId} form=${formId} endpoint=${endpointUri || '-'}`);
+      } else if (flowJson) {
+        await step('enviar asset', () => uploadFlowJson(creds, metaFlowId, flowJson));
+        mark('enviar asset', { meta_flow_id: metaFlowId });
+      }
+
+      // 3) Ler o endpoint_uri gravado (GET) e configurar se estiver vazio.
+      let details = await step('validar', () => getFlow(creds, metaFlowId));
+      mark('validar', {
+        meta_flow_id: metaFlowId, status: details?.status || null, endpoint_uri: details?.endpoint_uri || null,
+        health: details?.health_status?.can_send_message || null, validation_errors: (details?.validation_errors || []).length,
+      });
+      withEndpoint = withEndpoint || needsEndpoint(details) || !!details?.endpoint_uri;
+      if (withEndpoint && !details?.endpoint_uri) {
+        if (!endpointBaseUrl) return send(200, { ok: false, stage: 'configurar endpoint', error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)', trace });
+        const ep = await ensureEndpointUri(pool, {
+          companyId, connectionId, creds, metaFlowId, endpointBase: endpointBaseUrl,
+          previousFlowId: body.meta_flow_id || existing?.meta_flow_id || metaFlowId, mark,
+        });
+        details = ep.details || details;
+        endpointUri = ep.endpoint_uri || ep.tentado || endpointUri;
+        if (!ep.ok) {
+          return send(200, {
+            ok: false, stage: 'configurar endpoint', endpoint_uri: endpointUri, trace, http_status: 400,
+            meta_error: ep.meta_error || null,
+            error: ep.error === 'endpoint_uri não configurado'
+              ? 'endpoint_uri não configurado — o Flow não foi validado'
+              : ep.error,
+          });
+        }
+      }
+      // 4) Conferir: endpoint preenchido e health_status sem erro
+      if (withEndpoint) {
+        const blockers = endpointBlockers(details);
+        if (blockers.length) return send(200, { ok: false, stage: 'configurar endpoint', endpoint_uri: details?.endpoint_uri || endpointUri, error: blockers.join(' '), trace, http_status: 400 });
+      }
       const id = await saveForm(pool, {
-        id: existing?.id, ...base, base44_flow_id: body.base44_flow_id || existing?.base44_flow_id || null,
+        id: formId, ...base, base44_flow_id: body.base44_flow_id || existing?.base44_flow_id || null,
         meta_flow_id: metaFlowId, name: body.name || details.name || existing?.name || 'Formulário',
         categories: body.categories || details.categories || ['OTHER'], status: (details.status || 'DRAFT').toLowerCase(),
         screens: body.screens || existing?.screens || null, flow_json: body.screens && flowJson ? flowJson : (existing?.flow_json || null),
@@ -375,19 +624,110 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
       });
       return send(200, {
         ok: true, form_id: id, meta_flow_id: metaFlowId, name: details.name, status: details.status,
+        endpoint_uri: details.endpoint_uri || endpointUri || null, draft: !!(metaFlowId && String(details.status || '').toUpperCase() === 'DRAFT'),
         validation_errors: details.validation_errors || [], preview_url: details.preview?.preview_url || null,
-        json_version: details.json_version || null,
+        json_version: details.json_version || null, trace,
       });
     }
 
     if (action === 'publish') {
       const existing = await findForm(pool, companyId, connectionId, { formId: body.form_id, metaFlowId: body.meta_flow_id });
-      const metaFlowId = body.meta_flow_id || existing?.meta_flow_id;
-      if (!metaFlowId) return send(400, { ok: false, error: 'Formulário ainda não existe na Meta — valide antes de publicar' });
-      await publishFlow(creds, metaFlowId);
-      const details = await getFlow(creds, metaFlowId);
-      if (existing) await saveForm(pool, { ...existing, status: (details.status || 'published').toLowerCase(), validation_errors: [] });
-      return send(200, { ok: true, meta_flow_id: metaFlowId, status: details.status || 'PUBLISHED' });
+      // Publica o mesmo Flow que a validação deixou como rascunho deste formulário.
+      const storedDraft = existing?.meta_flow_id && !['published', 'deprecated'].includes(String(existing.status || '').toLowerCase())
+        ? existing.meta_flow_id
+        : null;
+      const metaFlowId = storedDraft || body.meta_flow_id || existing?.meta_flow_id;
+      if (!metaFlowId) return send(400, { ok: false, stage: 'publicar', error: 'Formulário ainda não existe na Meta — valide antes de publicar' });
+
+      // 1) GET /{FLOW_ID}?fields=endpoint_uri — o valor lido vai para o log.
+      let details = await step('validar', () => getFlow(creds, metaFlowId));
+      mark('validar', {
+        meta_flow_id: metaFlowId, status: details?.status || null, endpoint_uri: details?.endpoint_uri || null,
+        health: details?.health_status?.can_send_message || null, validation_errors: (details?.validation_errors || []).length,
+      });
+
+      // 2) Flow que exige endpoint (data_api_version): configura e confere antes de publicar.
+      const precisa = !!body.booking || flowWithEndpoint({}, existing?.flow_json)
+        || !!details?.endpoint_uri || needsEndpoint(details);
+      let endpointUsado = details?.endpoint_uri || null;
+      if (precisa && !details?.endpoint_uri) {
+        const endpointBaseUrl = endpointBase();
+        if (!endpointBaseUrl) return send(200, { ok: false, stage: 'configurar endpoint', error: 'Servidor de agendamento sem endereço público (defina FLOW_BOOKING_ENDPOINT_BASE no Railway)', trace });
+        const ep = await ensureEndpointUri(pool, {
+          companyId, connectionId, creds, metaFlowId, endpointBase: endpointBaseUrl,
+          previousFlowId: body.previous_flow_id || existing?.meta_flow_id || null, mark,
+        });
+        details = ep.details || details;
+        endpointUsado = ep.endpoint_uri || ep.tentado || endpointUsado;
+        if (!ep.ok) {
+          return send(200, {
+            ok: false, stage: 'configurar endpoint', endpoint_uri: endpointUsado, trace, http_status: 400,
+            meta_error: ep.meta_error || null,
+            error: ep.error === 'endpoint_uri não configurado'
+              ? 'endpoint_uri não configurado — o Flow não foi publicado'
+              : ep.error,
+          });
+        }
+      }
+
+      // 3) Guarda final: sem endpoint_uri confirmado, o publish NÃO é chamado.
+      if (precisa && !details?.endpoint_uri) {
+        mark('configurar endpoint', { bloqueio: 'endpoint_uri vazio — publish não chamado' });
+        return send(200, {
+          ok: false, stage: 'configurar endpoint', endpoint_uri: endpointUsado, trace, http_status: 400,
+          error: 'endpoint_uri não configurado — o Flow não foi publicado',
+        });
+      }
+      if (precisa) {
+        const blockers = endpointBlockers(details);
+        if (blockers.length) return send(200, { ok: false, stage: 'configurar endpoint', endpoint_uri: endpointUsado, error: blockers.join(' '), trace, http_status: 400 });
+      }
+
+      // Só publica sem erros de validação
+      const valErrors = details?.validation_errors || [];
+      if (valErrors.length) {
+        return send(200, {
+          ok: false, stage: 'validar', meta_flow_id: metaFlowId, validation_errors: valErrors, trace,
+          error: 'A Meta apontou erros no formulário — corrija antes de publicar.',
+        });
+      }
+
+      // 4) Publicar (só agora, com o endpoint confirmado pela Meta).
+      await step('publicar', () => publishFlow(creds, metaFlowId));
+      const after = await step('validar', () => getFlow(creds, metaFlowId));
+      mark('publicar', { meta_flow_id: metaFlowId, status: after?.status || 'PUBLISHED', endpoint_uri: after?.endpoint_uri || null });
+      if (existing) await saveForm(pool, { ...existing, status: (after.status || 'published').toLowerCase(), validation_errors: [] });
+      console.log(`[FLOW API] publicado meta=${metaFlowId} status=${after.status || 'PUBLISHED'} endpoint=${after.endpoint_uri ? 'ok' : '-'}`);
+      return send(200, { ok: true, meta_flow_id: metaFlowId, status: after.status || 'PUBLISHED', endpoint_uri: after.endpoint_uri || null, trace });
+    }
+
+    // Rascunhos na Meta: lista as tentativas que sobraram (e limpa os órfãos, se pedido).
+    if (action === 'drafts') {
+      const meta = await listMetaFlows(creds).catch((e) => ({ data: [], error: e.message }));
+      const { rows } = await pool.query(
+        `select id, meta_flow_id, name, status from whatsapp_flow_forms
+          where company_id = $1 and connection_id = $2 and meta_flow_id is not null`,
+        [companyId, connectionId],
+      ).catch(() => ({ rows: [] }));
+      const porMeta = new Map(rows.map((r) => [r.meta_flow_id, r]));
+      const drafts = (meta.data || [])
+        .filter((f) => String(f.status || '').toUpperCase() === 'DRAFT')
+        .map((f) => ({
+          meta_flow_id: f.id, name: f.name || null, status: f.status,
+          form_id: porMeta.get(f.id)?.id || null,
+          form_name: porMeta.get(f.id)?.name || null,
+          orfao: !porMeta.has(f.id),
+        }));
+      const deleted = [];
+      if (body.delete_orphans) {
+        for (const d of drafts.filter((x) => x.orfao)) {
+          await deleteFlow(creds, d.meta_flow_id)
+            .then(() => deleted.push(d.meta_flow_id))
+            .catch((e) => console.warn(`[FLOW API] excluir rascunho ${d.meta_flow_id}: ${e.message}`));
+        }
+        console.log(`[FLOW API] rascunhos órfãos excluídos: ${deleted.length}`);
+      }
+      return send(200, { ok: true, drafts, deleted, meta_error: meta.error || null });
     }
 
     if (action === 'deprecate') {
@@ -409,8 +749,15 @@ async function handleFlowApi(req, res, pool, { setBotSettingsPool }) {
 
     return send(400, { ok: false, error: `Ação desconhecida: ${action}` });
   } catch (e) {
-    console.error('[FLOW API] erro:', e.message);
-    return send(200, { ok: false, error: e.message, meta_error: e.meta || null });
+    console.error(`[FLOW API] erro etapa=${e.stage || '-'} msg=${e.message}${e.meta ? ` meta=${JSON.stringify(e.meta)}` : ''}`);
+    return send(200, {
+      ok: false,
+      stage: e.stage || null,
+      error: e.message,
+      meta_error: e.meta || null,
+      http_status: e.status || null,
+      trace,
+    });
   }
 }
 

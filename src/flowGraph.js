@@ -40,6 +40,9 @@ function createFlow(creds, { name, categories = ['OTHER'], flow_json, endpoint_u
   });
 }
 
+// Atualiza dados do Flow (ex.: endpoint_uri) sem trocar o JSON publicado.
+const updateFlow = (creds, metaFlowId, body) => graph(creds, metaFlowId, { method: 'POST', body });
+
 async function uploadFlowJson(creds, metaFlowId, flowJson) {
   const json = typeof flowJson === 'string' ? flowJson : JSON.stringify(flowJson);
   const form = new FormData();
@@ -65,6 +68,6 @@ const setEncryptionKey = (creds, publicPem) => graph(creds, `${creds.phone_numbe
 const getEncryption = (creds) => graph(creds, `${creds.phone_number_id}/whatsapp_business_encryption`);
 
 module.exports = {
-  GRAPH, graph, createFlow, uploadFlowJson, getFlow, publishFlow, deprecateFlow, deleteFlow, listMetaFlows,
+  GRAPH, graph, createFlow, updateFlow, uploadFlowJson, getFlow, publishFlow, deprecateFlow, deleteFlow, listMetaFlows,
   setEncryptionKey, getEncryption,
 };

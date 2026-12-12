@@ -14,6 +14,7 @@ const { loadCreds } = require('./botSettings');
 const { generateVoice } = require('./voiceAudio');
 const { runSheetsBlock } = require('./googleSheets');
 const { fieldValue, delayResumeAt } = require('./flowDates');
+const { showTyping } = require('./typingIndicator');
 const { normText } = require('./textNorm');
 const { sendFlowMessage, flowToken } = require('./whatsappFlows');
 const APP_URL = process.env.APP_URL || 'https://gocrm.base44.app';
@@ -315,6 +316,8 @@ function conditionNext(node, c) {
 // false = ação que interrompe o fluxo (fica com o Base44); 'dirty' = efeito que o Railway não prevê
 const PASS_TYPES = ['condition', 'delay', 'random', 'action', 'api_request', 'elevenlabs_audio', 'google_sheets', 'ai_agent'];
 const PASS_ACTIONS = ['add_tag', 'remove_tag', 'set_variable', 'clear_variable', 'set_status', 'move_funnel', 'create_deal', 'edit_deal', 'create_task', 'add_note', 'create_appointment', 'assign_attendant', 'appointment_status'];
+// Fórmula ("=...") em campo: o cálculo é feito pelo Base44 (base44/shared/flowFormula.ts)
+const isFormula = (a) => a.type === 'set_variable' && a.operation === 'set' && String(a.value || '').trim().startsWith('=');
 // Textos que a ação renderiza com variáveis (se o Railway não souber renderizar, o Base44 assume)
 const actionTexts = (a) => a.type === 'set_variable' && a.operation === 'set' ? [a.value] : a.type === 'add_note' ? [a.content]
   : a.type === 'create_task' || a.type === 'create_appointment' ? [a.title, a.description]
@@ -355,7 +358,7 @@ function applyActions(node, sim, vars, notices = []) {
     }
     if (a.type === 'set_variable' && a.field_key) {
       const old = sim.custom_fields[a.field_key] ?? null;
-      const known = (a.operation === 'set' && canRender(a.value, vars)) || a.operation === 'clear';
+      const known = (a.operation === 'set' && !isFormula(a) && canRender(a.value, vars)) || a.operation === 'clear';
       if (!known) dirty = true;
       else {
         sim.custom_fields[a.field_key] = a.operation === 'set' ? render(a.value, vars) : '';
@@ -372,7 +375,7 @@ function applyActions(node, sim, vars, notices = []) {
 async function applyActionsOwn(node, sim, vars, notices, opts) {
   const actions = (node.data || node.config || {}).actions || [];
   const ctx = opts.context || {};
-  if (!actions.every((a) => PASS_ACTIONS.includes(a.type) && actionTexts(a).every((t) => canRender(t, vars)))) return false;
+  if (!actions.every((a) => PASS_ACTIONS.includes(a.type) && !isFormula(a) && actionTexts(a).every((t) => canRender(t, vars)))) return false;
   // Valores dos campos antes de mexer em qualquer coisa (se o tipo do campo não puder ser lido, o Base44 assume)
   const col = { ...(ctx.collected || {}), ...opts.collected };
   const vals = [];
@@ -561,11 +564,13 @@ async function runSheets(node, vars, opts, flow) {
     : op === 'update' ? [...cols(cfg.columns), ...cols(cfg.update_columns), ...(cfg.contact_mappings || [])] : [];
   const parts = used.map((c) => c.value).concat(op === 'insert' ? [] : [cfg.search_column, cfg.search_value]);
   if (!parts.every((p) => canRender(p, vars))) return null;
-  const map = (list) => Object.fromEntries(cols(list).map((c) => [c.key, render(c.value, vars)]));
+  // Gravação na planilha: variável sem valor vira vazio (nunca o literal "{{...}}")
+  const renderSheet = (s, vars) => String(s || '').replace(VAR_RE, (m, k) => (isRemoved(nk(k)) ? '' : fmtDate(vars[nk(k)] ?? '')));
+  const map = (list) => Object.fromEntries(cols(list).map((c) => [c.key, renderSheet(c.value, vars)]));
   const context = {
     integration_id: cfg.integration_id, spreadsheet_id: cfg.spreadsheet_id, spreadsheet_name: cfg.spreadsheet_name || '',
     sheet_name: cfg.sheet_name, operation: cfg.operation || 'insert', mappings: map(cfg.columns), columns_to_update: map(cfg.update_columns),
-    search_column: render(cfg.search_column, vars), search_value: render(cfg.search_value, vars),
+    search_column: renderSheet(cfg.search_column, vars), search_value: renderSheet(cfg.search_value, vars),
     variable_mappings: (cfg.read_mappings || []).filter((m) => m.column && m.var_name).map((m) => ({ spreadsheet_column: m.column, crm_field: m.var_name })),
     on_not_found: cfg.create_if_not_found ? 'create' : undefined,
     flow_id: flow.base44_id, flow_name: flow.name, flow_block_id: node.id, contact_phone: opts.phone,
@@ -831,7 +836,12 @@ async function runFast(flow, startNodeId, opts, depth = 0) {
   while (node && isSupported(node, vars, opts.wait.left) && executed.length < 15 && !stop) {
     for (const raw of (node.data || node.config).sub_blocks) {
       const wait = subWaitMs(raw);
-      if (wait) { opts.wait.left -= wait; await sleep(wait); continue; }
+      if (wait) {
+        opts.wait.left -= wait;
+        if (raw.type === 'typing') await showTyping(creds, contact?.id);
+        await sleep(wait);
+        continue;
+      }
       if (raw.type === 'template') {
         const m = await sendTemplate(creds, phone, raw, vars);
         await push(m);

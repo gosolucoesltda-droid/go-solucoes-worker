@@ -24,6 +24,12 @@ async function handleIntegration(req, res, url) {
 
   const headers = {};
   for (const h of FORWARD_HEADERS) if (req.headers[h]) headers[h] = req.headers[h];
+  // O Base44 recusa (401) qualquer "Stripe-Signature" que não seja da conta Stripe do próprio app.
+  // A assinatura da conta do cliente segue em outro cabeçalho e é validada pela função.
+  if (headers['stripe-signature']) {
+    headers['x-stripe-signature'] = headers['stripe-signature'];
+    delete headers['stripe-signature'];
+  }
 
   try {
     const upstream = await fetch(`${APP_URL}/functions/${name}${url.search}`, {

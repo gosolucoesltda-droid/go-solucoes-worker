@@ -29,6 +29,20 @@ function getToken(req, url, body) {
   return String(req.headers['x-api-token'] || url.searchParams.get('api_token') || body.api_token || '').trim();
 }
 
+// Limite de requisições: 120 por minuto para cada token.
+const RATE = new Map();
+function tooManyRequests(token) {
+  const now = Date.now();
+  const win = RATE.get(token);
+  if (!win || now - win.start > 60000) {
+    RATE.set(token, { start: now, count: 1 });
+    if (RATE.size > 5000) RATE.clear();
+    return false;
+  }
+  win.count += 1;
+  return win.count > 120;
+}
+
 // Token do bot primeiro, depois o token da empresa (legado)
 async function resolveToken(pool, token) {
   const hash = crypto.createHash('sha256').update(token).digest('hex');
@@ -179,6 +193,7 @@ async function handlePublicApi(req, res, url, pool, callBase44Function) {
     if (!token) return send(res, 401, { error: 'Token não fornecido. Use X-API-Token, Authorization: Bearer ou api_token no body/query.' });
     const { company, connId } = await resolveToken(pool, token);
     if (!company) return send(res, 401, { error: 'Token inválido. Gere um novo token na página de API do painel.' });
+    if (tooManyRequests(token)) return send(res, 429, { error: 'Limite de 120 requisições por minuto atingido. Tente novamente em instantes.' });
     if (company.status !== 'active') return send(res, 403, { error: 'Empresa inativa ou suspensa' });
     if (body.company_id && body.company_id !== company.id) return send(res, 403, { error: 'company_id não corresponde ao token' });
     const [status, data] = await route({ pool, body, company, connId, callBase44Function });

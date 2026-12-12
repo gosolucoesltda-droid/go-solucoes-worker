@@ -21,6 +21,7 @@ const { handleWebhook, startWebhookRetries } = require('./webhookGateway');
 const { runFast, firstNodeId } = require('./fastPath');
 const { withDealVars, setDealVarsPool } = require('./dealVars');
 const { setDealLivePool } = require('./dealLive');
+const { setTypingPool } = require('./typingIndicator');
 const { liveTimeline } = require('./liveTimeline');
 const { ownStart } = require('./flowOwner');
 const { startWaitWatcher } = require('./waitWatcher');
@@ -354,6 +355,7 @@ async function connectPostgres() {
     setFactsPool(pgPool);
     setDealVarsPool(pgPool);
     setDealLivePool(pgPool);
+    setTypingPool(pgPool);
     setBotSettingsPool(pgPool);
     setAiPool(pgPool);
   }
