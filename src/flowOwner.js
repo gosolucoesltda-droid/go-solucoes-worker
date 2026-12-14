@@ -165,6 +165,20 @@ async function endWaiting(pool, contact, phone) {
   }
 }
 
+// O bloco de tempo sempre vale com a configuração atual: encerra as esperas anteriores
+// deste mesmo fluxo com o contato (execuções paradas em um bloco de tempo com outra
+// configuração, ex.: 15 horas → 15 segundos), para não retomarem com o tempo antigo.
+async function replacePreviousDelay(pool, contact, phone, flowId, keepId) {
+  const res = await pool.query(
+    `update crm_flow_executions set status = 'cancelled', completed_at = now(), updated_at = now(),
+     error_message = 'Espera anterior do bloco de tempo substituída pela configuração atual'
+     where company_id = $1 and connection_id = $2 and flow_id = $3 and contact_phone = $4
+       and status = 'waiting' and id <> $5 and context->>_wait_type = 'delay'`,
+    [contact.company_id, contact.connection_id, flowId, phone, keepId]
+  ).catch((e) => { console.warn('[OWNER] substituir espera anterior:', e.message); return { rowCount: 0 }; });
+  if (res.rowCount) console.log(`[OWNER] ${res.rowCount} espera(s) anterior(es) do bloco de tempo encerrada(s) — vale a configuração atual`);
+}
+
 // Estatísticas e registro de blocos no painel (sem esperar — fora do caminho da mensagem)
 function reportStats(flow, companyId, executionId, fast, started) {
   const nodeIds = [...(fast._executed_nodes || []), ...(fast._meta?.passed || [])];
@@ -197,6 +211,7 @@ async function ownStart(pool, { flow, contact, phone, fast, trigger, endWaiting:
       [id, contact.company_id, contact.connection_id, flow.base44_id, flow.name || null, phone, ...values(st)]
     );
     console.log(`[OWNER] "${flow.name}" iniciado e registrado pelo Railway exec=${id} status=${st.status}`);
+    if (st.status === 'waiting' && st.delayUntil) await replacePreviousDelay(pool, contact, phone, flow.base44_id, id);
   } catch (e) {
     console.error('[OWNER] registro da execução falhou (Base44 assume):', e.message);
     return false;
@@ -221,6 +236,7 @@ async function ownResume(pool, { exec, flow, contact, phone, fast, ctx, live }) 
     [exec.id, ...values(st)]
   );
   console.log(`[OWNER] "${flow.name}" retomado pelo Railway exec=${exec.id} status=${st.status}${st.delayUntil ? ` até ${st.delayUntil}` : ''}`);
+  if (st.status === 'waiting' && st.delayUntil) await replacePreviousDelay(pool, contact, phone, flow.base44_id, exec.id);
   if (m.applied) await commitEffects(pool, { contact, phone, meta: m }).catch((e) => console.error('[OWNER] efeitos:', e.message));
   await saveMessages(pool, contact, phone, fast, null).catch((e) => console.error('[OWNER] mensagens:', e.message));
   await settleNotices(pool, live);
