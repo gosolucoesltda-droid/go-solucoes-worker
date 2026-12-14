@@ -14,7 +14,7 @@ const { loadCreds } = require('./botSettings');
 const { generateVoice } = require('./voiceAudio');
 const { runSheetsBlock } = require('./googleSheets');
 const { fieldValue, delayResumeAt } = require('./flowDates');
-const { showTyping } = require('./typingIndicator');
+const { showTyping, startTyping } = require('./typingIndicator');
 const { normText } = require('./textNorm');
 const { sendFlowMessage, flowToken } = require('./whatsappFlows');
 const APP_URL = process.env.APP_URL || 'https://gocrm.base44.app';
@@ -529,10 +529,14 @@ async function runVoice(node, vars, opts, flowId) {
   const text = render(cfg.text || '', vars);
   if (!text.trim() || text.length > 5000) return null;
   const custom = cfg.use_default_settings === false;
-  // Railway gera sozinho (chave no Supabase); o Base44 só entra se faltar configuração ou falhar
-  const own = await generateVoice({ companyId: opts.companyId, text, cfg, flowId, nodeId: node.id, contactId: opts.contact?.id, phone: opts.phone });
-  if (own) return own;
+  // Enquanto o áudio é gerado o contato vê os três pontinhos no WhatsApp (nada é
+  // enviado): o indicador é renovado até o áudio ficar pronto e some quando ele chega.
+  const creds = await getCreds(opts.companyId, opts.connectionId).catch(() => null);
+  const stopTyping = await startTyping(creds, opts.contact?.id);
   try {
+    // Railway gera sozinho (chave no Supabase); o Base44 só entra se faltar configuração ou falhar
+    const own = await generateVoice({ companyId: opts.companyId, text, cfg, flowId, nodeId: node.id, contactId: opts.contact?.id, phone: opts.phone });
+    if (own) return own;
     const res = await fetch(`${APP_URL}/functions/workerTrigger`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${WORKER_SECRET}`, 'Content-Type': 'application/json' },
@@ -549,6 +553,8 @@ async function runVoice(node, vars, opts, flowId) {
   } catch (e) {
     console.error('[FAST] voz falhou (Base44 assume):', e.message);
     return null;
+  } finally {
+    stopTyping();
   }
 }
 

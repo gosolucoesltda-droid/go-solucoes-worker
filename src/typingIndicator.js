@@ -27,4 +27,14 @@ async function showTyping(creds, contactId) {
   }
 }
 
-module.exports = { setTypingPool, showTyping };
+// Mostra os três pontinhos agora e renova enquanto algo demora (ex.: gerar áudio).
+// A Meta encerra o indicador sozinha em ~25s, por isso a renovação. Devolve a
+// função que para a renovação — o indicador some ao enviar a mensagem.
+async function startTyping(creds, contactId, everyMs = 15000) {
+  await showTyping(creds, contactId);
+  const timer = setInterval(() => { showTyping(creds, contactId); }, everyMs);
+  if (timer.unref) timer.unref();
+  return () => clearInterval(timer);
+}
+
+module.exports = { setTypingPool, showTyping, startTyping };
