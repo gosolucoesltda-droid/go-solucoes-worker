@@ -173,7 +173,7 @@ async function replacePreviousDelay(pool, contact, phone, flowId, keepId) {
     `update crm_flow_executions set status = 'cancelled', completed_at = now(), updated_at = now(),
      error_message = 'Espera anterior do bloco de tempo substituída pela configuração atual'
      where company_id = $1 and connection_id = $2 and flow_id = $3 and contact_phone = $4
-       and status = 'waiting' and id <> $5 and context->>_wait_type = 'delay'`,
+       and status = 'waiting' and id <> $5 and context->>'_wait_type' = 'delay'`,
     [contact.company_id, contact.connection_id, flowId, phone, keepId]
   ).catch((e) => { console.warn('[OWNER] substituir espera anterior:', e.message); return { rowCount: 0 }; });
   if (res.rowCount) console.log(`[OWNER] ${res.rowCount} espera(s) anterior(es) do bloco de tempo encerrada(s) — vale a configuração atual`);
