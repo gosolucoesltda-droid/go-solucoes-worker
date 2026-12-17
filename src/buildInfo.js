@@ -3,12 +3,12 @@
 // com EXPECTED_WORKER_BUILD (src/components/flow/workerVersion.js) e avisa quando
 // o deploy do Railway está atrasado em relação ao app.
 // Ao publicar uma mudança no worker, atualize BUILD aqui E no app.
-const BUILD = '2026-12-12-flow-name-2';
-const BUILT_AT = '2026-12-12';
+const BUILD = '2026-12-16-periodo-1';
+const BUILT_AT = '2026-12-16';
 const FEATURES = [
   'flows', 'booking_setup', 'booking_endpoint', 'booking_metrics', 'booking_guarantee',
   'field_date_ref', 'product_node', 'chat_payload', 'endpoint_guard', 'publish_trace',
-  'versioned_publish', 'inline_calendar', 'flow_token_in_reply',
+  'versioned_publish', 'inline_calendar', 'flow_token_in_reply', 'booking_period',
 ];
 // Ações aceitas pelo POST /whatsapp-flow (mais as rotas auxiliares).
 // Usado pelo app para saber se o worker no ar já entende o que o editor envia.
