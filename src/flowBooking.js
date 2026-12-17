@@ -450,24 +450,160 @@ function resumoData(data, screens, resumoIdx) {
   const nome = String(data.nome || '').trim();
   const email = String(data.email || '').trim();
   const dia = String(data.data_agendamento || data.date || '');
+  // Período: a saída também volta preenchida no resumo (voltar e reabrir a tela)
+  const saida = String(data.data_saida || data.saida || '');
   const hora = String(data.horario || data.time || '');
   const obs = String(data.note || data.observacao || '').trim();
   const linhas = [];
   if (nome) linhas.push(`Nome: ${nome}`);
   if (email) linhas.push(`E-mail: ${email}`);
   if (dia) linhas.push(`Data: ${brDate(dia)}`);
+  if (saida) linhas.push(`Saída: ${brDate(saida)}`);
   if (hora) linhas.push(`Horário: ${hora}`);
   if (obs) linhas.push(`Observação: ${obs}`);
 
   // Campos declarados no data model da tela voltam preenchidos (dia e hora em ISO)
-  const campos = new Set(['data_agendamento', 'horario']);
+  const campos = new Set(['data_agendamento', 'data_saida', 'horario']);
   (screens || []).slice(0, resumoIdx).forEach((s) => {
     (s.blocks || []).forEach((b) => { if (b.name) campos.add(b.name); });
   });
-  const valores = { nome, email, data_agendamento: dia, horario: hora, note: obs };
+  const valores = { nome, email, data_agendamento: dia, data_saida: saida, horario: hora, note: obs };
   const out = { resumo: linhas.join('\n') };
   for (const k of campos) out[k] = valores[k] ?? '';
   return out;
+}
+
+// ═══ Modo período (entrada e saída) ═══
+// A disponibilidade continua vindo SÓ de publicBooking (periodo_dias / periodo_check):
+// nenhuma regra de agenda é reescrita aqui.
+
+/** Dias em que o cliente pode iniciar a locação (cache curto por token). */
+async function periodoDiasFor(link, ctx, tipoId) {
+  const key = cacheKey(link.token, 'pdias', tipoId || '');
+  const cached = cacheGet(key);
+  if (cached) return cached;
+  const started = Date.now();
+  const res = await bookingApi({
+    action: 'periodo_dias', slug: bookingCfg(link).slug || '', days: 60,
+    tipo_agendamento_id: tipoId || null,
+  });
+  const days = res.days || [];
+  cacheSet(key, days);
+  record('DATA', 'live', Date.now() - started, ctx.meta);
+  return days;
+}
+
+/** O período escolhido está livre e cumpre o mínimo de diárias? */
+function periodoCheckFor(link, { entrada, saida, hora, tipoId }) {
+  return bookingApi({
+    action: 'periodo_check', slug: bookingCfg(link).slug || '',
+    entrada, saida, hora_entrada: hora || null,
+    tipo_agendamento_id: tipoId || null,
+  });
+}
+
+const addDays = (date, n) => new Date(Date.parse(`${date}T12:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+
+/**
+ * Mínimo de diárias da data de entrada — mesma regra do agendaPeriodo.ts
+ * (regra geral, fim de semana e datas especiais). Serve só para a data mínima
+ * de saída no calendário: a conferência oficial é sempre o periodo_check.
+ */
+function minimoDaEntrada(periodo, entrada) {
+  const p = periodo || {};
+  let min = Math.max(1, Number(p.minimo) || 1);
+  if (!entrada) return min;
+  const [y, mo, d] = String(entrada).split('-').map(Number);
+  const wd = new Date(Date.UTC(y, (mo || 1) - 1, d || 1, 12)).getUTCDay();
+  const fimSemana = [5, 6, 0].includes(wd);
+  if (fimSemana && Number(p.minimoFimSemana) > 0) min = Number(p.minimoFimSemana);
+  for (const r of p.regras || []) {
+    if (r.inicio && entrada < r.inicio) continue;
+    if (r.fim && entrada > r.fim) continue;
+    if (r.apenasFimSemana && !fimSemana) continue;
+    if (Number(r.minimo) > min) min = Number(r.minimo);
+  }
+  return min;
+}
+
+/** Dados da tela do calendário no modo período (TODOS os campos do data model). */
+function periodoScreenData({ days, periodo, entrada, erroPeriodo }) {
+  const list = days || [];
+  const horarios = (periodo?.horarios || ['14:00']).map((h) => ({ id: String(h), title: String(h) }));
+  return {
+    data_min: brtToday(),
+    data_max: list.length ? list[list.length - 1].date : brtToday(),
+    dias_indisponiveis: list.filter((d) => d.livre !== true).map((d) => d.date),
+    // A saída nunca fica antes da entrada: mínimo de diárias daquela entrada
+    data_saida_min: entrada ? addDays(entrada, minimoDaEntrada(periodo, entrada)) : brtToday(),
+    saida_ativa: !!entrada,
+    periodo_erro: erroPeriodo || '',
+    horarios,
+    horario_ativo: horarios.length > 0,
+    horario_erro: '',
+  };
+}
+
+/**
+ * Tela do calendário no modo período: entrada e saída na MESMA tela do formulário.
+ * - abertura/voltar: dias livres e bloqueados
+ * - escolha da entrada: libera a saída a partir do mínimo de diárias
+ * - escolha da saída: confere o período (ocupação + mínimo) e devolve o aviso
+ */
+async function periodStep({ action, screen, data, link, cfg, periodo, ctx, t0, ids, calIdx, calScreen, onCalendar, respostas }) {
+  const tipoId = String(cfg?.tipo_id || '');
+  const entrada = String(data.data_agendamento || data.entrada || '');
+  const saida = String(data.data_saida || data.saida || '');
+  const days = await periodoDiasFor(link, ctx, tipoId);
+
+  // Tela anterior ao calendário: entrega a tela do calendário já pronta
+  if (!onCalendar) {
+    if (action === 'init' || action === 'back') return { screen, data: {} };
+    const alvo = ids[ids.indexOf(screen) + 1] || calScreen || screen;
+    return { screen: alvo, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada: '' }) } };
+  }
+
+  // Abertura (INIT) e voltar: dias disponíveis, saída ainda desativada
+  if (action === 'init' || action === 'back') {
+    return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada: '' }) } };
+  }
+
+  if (action === 'data_exchange') {
+    // Botão "Continuar" do calendário: confere o período (com o horário escolhido)
+    // e só então mostra o resumo. Datas ocupadas ou abaixo do mínimo voltam na
+    // mesma tela, com o aviso no campo da saída.
+    if (data.__resumo) {
+      const hora = String(data.horario || '') || (periodo?.horarios || [])[0] || '';
+      const chk = await periodoCheckFor(link, { entrada, saida, hora, tipoId }).catch(() => null);
+      if (chk && chk.livre === false) {
+        const erro = chk.erro || 'Essas datas já estão reservadas. Escolha outras datas.';
+        console.log(`[FLOW-BOOKING] período recusado entrada=${entrada} saída=${saida} ${hora} token=${mask(link.token)}`);
+        return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada, erroPeriodo: erro }) } };
+      }
+      const resumoScreen = ids[calIdx + 1] || null;
+      if (resumoScreen) {
+        console.log(`[FLOW-BOOKING] período ${entrada} → ${saida} ${hora} → resumo ${resumoScreen} token=${mask(link.token)} ${Date.now() - t0}ms`);
+        return {
+          screen: resumoScreen,
+          data: {
+            ...respostas,
+            nome: String(data.nome || ''),
+            email: String(data.email || ''),
+            data_agendamento: entrada,
+            data_saida: saida,
+            horario: hora,
+          },
+        };
+      }
+    }
+    // Escolha de entrada/saída: recalcula a data mínima de saída e limpa o aviso
+    return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada }) } };
+  }
+
+  // Conclusão: o agendamento é criado pelo webhook (nfm_reply), não aqui
+  if (action === 'complete') return { screen, data: periodoScreenData({ days, periodo, entrada }) };
+
+  return { screen, data: {} };
 }
 
 /**
@@ -490,7 +626,8 @@ const letterFor = (i) => {
 
 async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
   const tipo = await resolverTipo(link, cfg);
-  const sel = { tipo: tipo?.id || '', duracao: duracaoPadrao(tipo, cfg), label: tipo?.nome || '' };
+  // Duração escolhida na tela do formulário (tipo com opções) ou a padrão do tipo
+  const sel = { tipo: tipo?.id || '', duracao: String(data.duracao || '') || duracaoPadrao(tipo, cfg), label: tipo?.nome || '' };
   const date = String(data.data_agendamento || data.date || data.date_cal || data.date_list || '');
 
   // Telas do formulário na ordem do editor: o calendário pode estar em qualquer uma.
@@ -514,6 +651,14 @@ async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
     .forEach((s) => (s.blocks || []).forEach((b) => { if (b.name) anteriores.add(b.name); }));
   const respostas = {};
   for (const k of anteriores) if (data[k] !== undefined) respostas[k] = data[k];
+
+  // ── Modo período (entrada e saída): tela própria, sem tocar no fluxo por horário ──
+  // O tipo por período foi congelado no link (cfg.modo) na hora do envio.
+  if (cfg?.modo === 'periodo') {
+    return await periodStep({
+      action, screen, data, link, cfg, periodo: cfg.periodo || {}, ctx, t0, ids, calIdx, calScreen, onCalendar, respostas,
+    });
+  }
 
   // ── Tela anterior ao calendário: devolve a tela do calendário já pronta ──
   // O botão dessa tela usa data_exchange; a resposta traz os dias disponíveis,
@@ -595,14 +740,21 @@ async function handleBookingFlow(req, res, url, pool) {
   const t0 = Date.now();
   const ctx = { t0, meta: { pool, connectionId, action: incoming.action } };
 
+  // Fica fora do try para a resposta de erro saber o modo do agendamento (período)
+  let link = null;
   try {
     if (!pool) throw new Error('banco indisponível');
     // Falha: o modelo antigo continua na tela DATA; o Flow gerado pelo formulário
-    // mostra a mensagem no próprio campo de horário, na mesma tela.
-    const failScreen = (message) => (LEGACY_SCREENS.has(screen)
-      ? errorScreen(message)
-      : { screen, data: bookingScreenData([], [], message) });
-    const link = await getLink(pool, token);
+    // mostra a mensagem no próprio campo, na mesma tela (no período, no campo da saída).
+    const failScreen = (message) => {
+      if (LEGACY_SCREENS.has(screen)) return errorScreen(message);
+      const block = bookingBlockOf(link);
+      if (block?.booking?.modo === 'periodo') {
+        return { screen, data: periodoScreenData({ days: [], periodo: block.booking.periodo || {}, erroPeriodo: message }) };
+      }
+      return { screen, data: bookingScreenData([], [], message) };
+    };
+    link = await getLink(pool, token);
     if (!link) {
       console.warn(`[FLOW-BOOKING] token ${mask(token)} não encontrado`);
       return reply(failScreen(MSG_ERRO));
@@ -822,9 +974,13 @@ async function handleBookingFlow(req, res, url, pool) {
     return reply(errorScreen(MSG_ERRO));
   } catch (e) {
     console.error(`[FLOW-BOOKING] erro token=${mask(token)} action=${incoming.action || '-'} screen=${screen || '-'}:`, e.message);
-    return reply(LEGACY_SCREENS.has(screen)
-      ? errorScreen(MSG_ERRO)
-      : { screen, data: bookingScreenData([], [], MSG_ERRO) });
+    if (LEGACY_SCREENS.has(screen)) return reply(errorScreen(MSG_ERRO));
+    // Período: a tela precisa de TODOS os campos do data model, senão o calendário quebra
+    const bloco = bookingBlockOf(link);
+    if (bloco?.booking?.modo === 'periodo') {
+      return reply({ screen, data: periodoScreenData({ days: [], periodo: bloco.booking.periodo || {}, erroPeriodo: MSG_ERRO }) });
+    }
+    return reply({ screen, data: bookingScreenData([], [], MSG_ERRO) });
   }
 }
 
