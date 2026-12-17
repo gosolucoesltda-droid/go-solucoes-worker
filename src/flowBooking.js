@@ -526,10 +526,13 @@ function minimoDaEntrada(periodo, entrada) {
   return min;
 }
 
-/** Dados da tela do calendário no modo período (TODOS os campos do data model). */
+/**
+ * Dados da tela do calendário no modo período (TODOS os campos do data model).
+ * Sem horários até a data de entrada ser escolhida: a lista sai do servidor,
+ * já filtrada pela ocupação do período (ver periodoScreenLive).
+ */
 function periodoScreenData({ days, periodo, entrada, erroPeriodo }) {
   const list = days || [];
-  const horarios = (periodo?.horarios || ['14:00']).map((h) => ({ id: String(h), title: String(h) }));
   return {
     data_min: brtToday(),
     data_max: list.length ? list[list.length - 1].date : brtToday(),
@@ -538,9 +541,34 @@ function periodoScreenData({ days, periodo, entrada, erroPeriodo }) {
     data_saida_min: entrada ? addDays(entrada, minimoDaEntrada(periodo, entrada)) : brtToday(),
     saida_ativa: !!entrada,
     periodo_erro: erroPeriodo || '',
+    horarios: [],
+    horario_ativo: false,
+    horario_erro: '',
+  };
+}
+
+/** Horários de entrada livres para a entrada/saída escolhidas (regra no servidor). */
+async function periodoHorariosFor(link, { entrada, saida, tipoId }) {
+  if (!entrada) return [];
+  const res = await bookingApi({
+    action: 'periodo_horarios', slug: bookingCfg(link).slug || '',
+    entrada, saida: saida || null, tipo_agendamento_id: tipoId || null,
+  }).catch(() => null);
+  return (res?.horarios || []).filter((h) => h.livre !== false);
+}
+
+/**
+ * Tela do período com os horários de entrada já filtrados: só aparecem os que
+ * estão livres para o período escolhido (reserva existente, limpeza e bloqueio).
+ */
+async function periodoScreenLive({ link, tipoId, days, periodo, entrada, saida, erroPeriodo }) {
+  const livres = await periodoHorariosFor(link, { entrada, saida, tipoId });
+  const horarios = livres.map((h) => ({ id: String(h.hora), title: String(h.hora) }));
+  return {
+    ...periodoScreenData({ days, periodo, entrada, erroPeriodo }),
     horarios,
     horario_ativo: horarios.length > 0,
-    horario_erro: '',
+    horario_erro: entrada && !horarios.length ? 'Nenhum horário de entrada livre nesse dia' : '',
   };
 }
 
@@ -578,7 +606,7 @@ async function periodStep({ action, screen, data, link, cfg, periodo, ctx, t0, i
       if (chk && chk.livre === false) {
         const erro = chk.erro || 'Essas datas já estão reservadas. Escolha outras datas.';
         console.log(`[FLOW-BOOKING] período recusado entrada=${entrada} saída=${saida} ${hora} token=${mask(link.token)}`);
-        return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada, erroPeriodo: erro }) } };
+        return { screen, data: { ...respostas, ...(await periodoScreenLive({ link, tipoId, days, periodo, entrada, saida, erroPeriodo: erro })) } };
       }
       const resumoScreen = ids[calIdx + 1] || null;
       if (resumoScreen) {
@@ -596,8 +624,9 @@ async function periodStep({ action, screen, data, link, cfg, periodo, ctx, t0, i
         };
       }
     }
-    // Escolha de entrada/saída: recalcula a data mínima de saída e limpa o aviso
-    return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada }) } };
+    // Escolha de entrada/saída: recalcula a data mínima de saída, limpa o aviso e
+    // devolve só os horários de entrada livres para o período escolhido
+    return { screen, data: { ...respostas, ...(await periodoScreenLive({ link, tipoId, days, periodo, entrada, saida })) } };
   }
 
   // Conclusão: o agendamento é criado pelo webhook (nfm_reply), não aqui
