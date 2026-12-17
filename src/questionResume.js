@@ -110,7 +110,8 @@ async function resumeQuestion(ev, pool, contact, msg, { tryFast, claim }) {
       next = wc.next_node_timeout_id || nextOf(node);
     } else {
       await saveAnswer(pool, contact, ctx, wc, sysField, text);
-      next = wc.next_node_id || nextOf(node);
+      // Bloco que já seguiu pelo "Próximo passo" ao ser alcançado: a resposta não repete esse ramo
+      next = wc.next_node_id || (ctx._next_step_from === ex.current_node_id ? null : nextOf(node));
     }
     for (const k of ['_wait_type', '_wait_config', '_wait_node_id', '_wait_timeout_at', '_ai_responded']) delete ctx[k];
     if (!next) {
