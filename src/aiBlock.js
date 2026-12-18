@@ -31,7 +31,7 @@ function waitState(cfg = {}, nodeId, next) {
     output_variables: cfg.output_variables, context_message_count: cfg.context_message_count ?? 10,
     api_account_id: cfg.api_account_id, el_api_account_id: cfg.el_api_account_id,
     default_timeout_hours: cfg.default_timeout_hours, entry_behavior: cfg.entry_behavior,
-    voice_response_enabled: cfg.voice_response_enabled, el_voice_id: cfg.el_voice_id, el_model_id: cfg.el_model_id,
+    voice_response_enabled: cfg.voice_response_enabled, voice_max_chars: cfg.voice_max_chars, el_voice_id: cfg.el_voice_id, el_model_id: cfg.el_model_id,
     el_stability: cfg.el_stability, el_similarity_boost: cfg.el_similarity_boost, el_style: cfg.el_style,
     el_use_speaker_boost: cfg.el_use_speaker_boost, node_id: nodeId, next_node_id: next ?? null,
   };
@@ -65,6 +65,7 @@ async function callAi(opts, cfg, text, type) {
       knowledge_documents: cfg.knowledge_documents || undefined, response_mode: cfg.response_mode || 'single',
       conditional_outputs: cfg.conditional_outputs || undefined, output_variables: cfg.output_variables || undefined,
       context_message_count: cfg.context_message_count ?? 10, voice_response_enabled: cfg.voice_response_enabled || undefined,
+      voice_max_chars: cfg.voice_max_chars ?? undefined,
       account_id: cfg.api_account_id || undefined, el_account_id: cfg.el_api_account_id || undefined,
       el_voice_id: cfg.el_voice_id || undefined, el_model_id: cfg.el_model_id || undefined,
       el_stability: cfg.el_stability ?? undefined, el_similarity_boost: cfg.el_similarity_boost ?? undefined,

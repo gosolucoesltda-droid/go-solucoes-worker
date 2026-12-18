@@ -16,7 +16,7 @@ function tokenizeLabel(label) {
 
 function buildSystemPrompt(opts = {}) {
   const { customPrompt = '', responseMode = 'single', conditionalOutputs = [], outputVariables = [], maxTokens = 500,
-    knowledgeDocuments = [], contextMessages = [], voiceResponseEnabled = false } = opts;
+    knowledgeDocuments = [], contextMessages = [], voiceResponseEnabled = false, voiceMaxChars = 0 } = opts;
   const isConditional = responseMode === 'conditional';
   const hasOutputVariables = outputVariables.length > 0;
   const useJson = isConditional || (responseMode === 'single' && hasOutputVariables);
@@ -148,6 +148,7 @@ function buildSystemPrompt(opts = {}) {
     p += '   - O marcador [AUDIO] deve ser a PRIMEIRA coisa no campo "message", antes de qualquer texto\n';
     p += '   - O texto após [AUDIO] será convertido em áudio via ElevenLabs e enviado como mensagem de voz\n';
     p += '   - Use [AUDIO] SEMPRE que o prompt customizado indicar resposta em áudio para aquela situação\n';
+    if (voiceMaxChars > 0) p += `   - REGRA AUTOMÁTICA DO SISTEMA: respostas com mais de ${voiceMaxChars} caracteres são enviadas em áudio automaticamente, mesmo sem o marcador. Escreva a resposta natural, sem tentar contar caracteres\n`;
     p += '   - REGRA CRÍTICA: Se o contato pedir explicitamente "responda por áudio", "me explique por áudio", "fale por voz" ou similar, e o prompt permitir áudio, você DEVE usar [AUDIO]\n';
     p += '   - Para respostas normais em texto, NÃO use o marcador [AUDIO]\n';
     p += '   - Exemplo: se o prompt diz "quando o cliente pedir explicação de serviço, responda em áudio", então:\n';

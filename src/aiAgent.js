@@ -70,7 +70,7 @@ async function downloadMedia(creds, mediaId) {
 
 async function transcribe(pool, creds, key, contactId) {
   const { rows: [m] } = await pool.query(
-    `select media_id, mime_type from crm_messages where contact_id = $1 and direction = 'inbound' and tipo = 'audio' and media_id is not null order by sent_at desc limit 1`, [contactId]);
+    `select id, media_id, mime_type from crm_messages where contact_id = $1 and direction = 'inbound' and tipo = 'audio' and media_id is not null order by sent_at desc limit 1`, [contactId]);
   if (!m) throw new Error('Nenhuma mensagem de áudio encontrada');
   const { buf, mime } = await downloadMedia(creds, m.media_id);
   const type = m.mime_type || mime || 'audio/ogg';
@@ -81,7 +81,11 @@ async function transcribe(pool, creds, key, contactId) {
   const res = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form });
   const data = await res.json();
   if (!res.ok || !data.text?.trim()) throw new Error(data.error?.message || 'transcrição vazia');
-  return data.text.trim();
+  const text = data.text.trim();
+  // A transcrição fica gravada na própria mensagem: o painel mostra abaixo do áudio
+  // e a IA lê depois como se fosse o texto do contato.
+  if (m.id) await pool.query(`update crm_messages set body = $2 where id = $1`, [m.id, text]).catch(() => {});
+  return text;
 }
 
 async function history(pool, contactId, count) {
@@ -126,7 +130,9 @@ async function speak(creds, to, el, p, text) {
   const up = await metaPost(creds, 'media', form, false);
   const data = await metaPost(creds, 'messages', { messaging_product: 'whatsapp', to, type: 'audio', audio: { id: up.id, voice: true } });
   return {
-    msg: { tipo: 'audio', body: 'Áudio', audio_media_id: up.id, buttons: [], wa_id: data.messages?.[0]?.id || null, at: new Date().toISOString() },
+    // body = o texto falado: é a transcrição que aparece no painel e o que a IA
+    // lê no histórico como a sua própria fala (antes ficava só "Áudio").
+    msg: { tipo: 'audio', body: text, audio_media_id: up.id, buttons: [], wa_id: data.messages?.[0]?.id || null, at: new Date().toISOString() },
     log: { ...log, audio_file_size_bytes: buf.length, response_time_ms: Date.now() - t },
   };
 }
@@ -262,8 +268,13 @@ async function processAi(pool, p) {
 
   let asAudio = false;
   const audioMark = p.voice_response_enabled && send && send.match(/^\[AUDIO\]\s*/i);
-  if (audioMark) {
-    const audioText = send.slice(audioMark[0].length).trim();
+  // Regra do bloco: resposta acima do limite configurado vai só em áudio.
+  // Feito aqui porque o modelo não consegue contar caracteres com segurança.
+  // Botão com link continua em texto (o link precisa aparecer na mensagem).
+  const voiceLimit = p.voice_response_enabled ? Math.max(0, Number(p.voice_max_chars) || 0) : 0;
+  const autoAudio = !audioMark && voiceLimit > 0 && send && !/\[BOTAO:/i.test(send) && send.length > voiceLimit;
+  if (audioMark || autoAudio) {
+    const audioText = audioMark ? send.slice(audioMark[0].length).trim() : send.trim();
     if (audioText) {
       send = audioText;
       try {

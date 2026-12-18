@@ -102,6 +102,18 @@ function readAvailability(token, tipoId, duracao) {
 function writeAvailability(token, tipoId, duracao, days) {
   cacheSet(cacheKey(token, 'avail', `${tipoId || ''}:${duracao || ''}`), days);
 }
+// Janela de datas permitida pelo tipo (antecedência mín./máx.), vinda do publicBooking.
+function writeWindow(token, kind, extra, win) {
+  cacheSet(cacheKey(token, kind, extra), win);
+}
+function readWindow(token, kind, extra) {
+  return cacheGet(cacheKey(token, kind, extra)) || null;
+}
+/** Horário: janela do tipo + duração escolhida. */
+const winFor = (link, sel = {}) =>
+  readWindow(link?.token, 'win', `${sel?.tipo || ''}:${sel?.duracao || ''}`) || {};
+/** Período: janela do tipo (entrada/saída). */
+const winPeriodoFor = (link, tipoId) => readWindow(link?.token, 'pwin', tipoId || '') || {};
 function readSlots(token, date, tipoId, duracao) {
   return cacheGet(cacheKey(token, 'slots', `${date}:${tipoId || ''}:${duracao || ''}`));
 }
@@ -265,12 +277,16 @@ function dataScreenData(link, days, error, sel = {}) {
   if (!open.length && !msg) msg = 'Sem horários livres nos próximos dias.';
   // Tipo e duração viajam com a tela para o passo seguinte
   const carry = { tipo: sel?.tipo || '', duracao: sel?.duracao || '', tipo_label: sel?.label || '' };
+  // Calendário: a janela vem da antecedência do tipo, não do tamanho da lista carregada
+  const win = winFor(link, sel);
+  const minDate = win.min_date || brtToday();
+  const maxDate = win.max_date || ((days || []).length ? days[days.length - 1].date : brtToday());
 
   if (listMode) {
     return {
       ...carry,
       mode_calendar: false, mode_list: true,
-      min_date: brtToday(), max_date: (days || []).length ? days[days.length - 1].date : brtToday(),
+      min_date: minDate, max_date: maxDate,
       unavailable: [],
       days: open.slice(0, 10).map((d) => ({ id: d.date, title: shortLabel(d.date), description: slotsLabel(d.slots.length) })),
       has_error: !!msg, error: msg,
@@ -279,8 +295,8 @@ function dataScreenData(link, days, error, sel = {}) {
   return {
     ...carry,
     mode_calendar: true, mode_list: false,
-    min_date: brtToday(),
-    max_date: (days || []).length ? days[days.length - 1].date : brtToday(),
+    min_date: minDate,
+    max_date: maxDate,
     unavailable: (days || []).filter((d) => !(d.slots || []).length).map((d) => d.date),
     days: [],
     has_error: !!msg, error: msg,
@@ -303,6 +319,11 @@ async function availabilityFor(link, ctx, sel = {}) {
   });
   const days = res.days || [];
   writeAvailability(link.token, tipoId, duracao, days);
+  if (res.min_date || res.max_date) {
+    writeWindow(link.token, 'win', `${tipoId || ''}:${duracao || ''}`, {
+      min_date: res.min_date || null, max_date: res.max_date || null,
+    });
+  }
   record('DATA', 'live', Date.now() - started, ctx.meta);
   return days;
 }
@@ -420,13 +441,14 @@ function slotOptions(slots) {
  * dias livres/bloqueados, horários do dia escolhido e o estado do Dropdown.
  * Sem vaga, a mensagem vai no próprio campo (horario_erro), nunca como opção falsa.
  */
-function bookingScreenData(days, slots, erro = '') {
+function bookingScreenData(days, slots, erro = '', win = {}) {
   const list = days || [];
   const abertos = list.filter((d) => (d.slots || []).length);
   const horarios = slotOptions(slots);
   return {
-    data_min: brtToday(),
-    data_max: (abertos.length ? abertos[abertos.length - 1].date : list[list.length - 1]?.date) || brtToday(),
+    // Datas do calendário: antecedência mínima e máxima do tipo (não o fim da lista)
+    data_min: win?.min_date || brtToday(),
+    data_max: win?.max_date || ((abertos.length ? abertos[abertos.length - 1].date : list[list.length - 1]?.date) || brtToday()),
     dias_indisponiveis: list.filter((d) => !(d.slots || []).length).map((d) => d.date),
     horarios,
     horario_ativo: horarios.length > 0,
@@ -489,6 +511,11 @@ async function periodoDiasFor(link, ctx, tipoId) {
   });
   const days = res.days || [];
   cacheSet(key, days);
+  if (res.min_date || res.max_date) {
+    writeWindow(link.token, 'pwin', tipoId || '', {
+      min_date: res.min_date || null, max_date: res.max_date || null,
+    });
+  }
   record('DATA', 'live', Date.now() - started, ctx.meta);
   return days;
 }
@@ -531,11 +558,12 @@ function minimoDaEntrada(periodo, entrada) {
  * Sem horários até a data de entrada ser escolhida: a lista sai do servidor,
  * já filtrada pela ocupação do período (ver periodoScreenLive).
  */
-function periodoScreenData({ days, periodo, entrada, erroPeriodo }) {
+function periodoScreenData({ days, periodo, entrada, erroPeriodo, win }) {
   const list = days || [];
   return {
-    data_min: brtToday(),
-    data_max: list.length ? list[list.length - 1].date : brtToday(),
+    // Datas do calendário: antecedência mínima e máxima do tipo (não o fim da lista)
+    data_min: win?.min_date || brtToday(),
+    data_max: win?.max_date || (list.length ? list[list.length - 1].date : brtToday()),
     dias_indisponiveis: list.filter((d) => d.livre !== true).map((d) => d.date),
     // A saída nunca fica antes da entrada: mínimo de diárias daquela entrada
     data_saida_min: entrada ? addDays(entrada, minimoDaEntrada(periodo, entrada)) : brtToday(),
@@ -565,7 +593,7 @@ async function periodoScreenLive({ link, tipoId, days, periodo, entrada, saida, 
   const livres = await periodoHorariosFor(link, { entrada, saida, tipoId });
   const horarios = livres.map((h) => ({ id: String(h.hora), title: String(h.hora) }));
   return {
-    ...periodoScreenData({ days, periodo, entrada, erroPeriodo }),
+    ...periodoScreenData({ days, periodo, entrada, erroPeriodo, win: winPeriodoFor(link, tipoId) }),
     horarios,
     horario_ativo: horarios.length > 0,
     horario_erro: entrada && !horarios.length ? 'Nenhum horário de entrada livre nesse dia' : '',
@@ -583,17 +611,18 @@ async function periodStep({ action, screen, data, link, cfg, periodo, ctx, t0, i
   const entrada = String(data.data_agendamento || data.entrada || '');
   const saida = String(data.data_saida || data.saida || '');
   const days = await periodoDiasFor(link, ctx, tipoId);
+  const win = winPeriodoFor(link, tipoId);
 
   // Tela anterior ao calendário: entrega a tela do calendário já pronta
   if (!onCalendar) {
     if (action === 'init' || action === 'back') return { screen, data: {} };
     const alvo = ids[ids.indexOf(screen) + 1] || calScreen || screen;
-    return { screen: alvo, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada: '' }) } };
+    return { screen: alvo, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada: '', win }) } };
   }
 
   // Abertura (INIT) e voltar: dias disponíveis, saída ainda desativada
   if (action === 'init' || action === 'back') {
-    return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada: '' }) } };
+    return { screen, data: { ...respostas, ...periodoScreenData({ days, periodo, entrada: '', win }) } };
   }
 
   if (action === 'data_exchange') {
@@ -630,7 +659,7 @@ async function periodStep({ action, screen, data, link, cfg, periodo, ctx, t0, i
   }
 
   // Conclusão: o agendamento é criado pelo webhook (nfm_reply), não aqui
-  if (action === 'complete') return { screen, data: periodoScreenData({ days, periodo, entrada }) };
+  if (action === 'complete') return { screen, data: periodoScreenData({ days, periodo, entrada, win }) };
 
   return { screen, data: {} };
 }
@@ -698,14 +727,14 @@ async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
     const days = await availabilityFor(link, ctx, sel);
     record('DATA', 'live', Date.now() - t0, ctx.meta);
     console.log(`[FLOW-BOOKING] ${screen} → ${alvo} dias=${(days || []).length} token=${mask(link.token)} ${Date.now() - t0}ms`);
-    return { screen: alvo, data: { ...respostas, ...bookingScreenData(days, []) } };
+    return { screen: alvo, data: { ...respostas, ...bookingScreenData(days, [], '', winFor(link, sel)) } };
   }
 
   // ── Abertura (INIT) e voltar: dias disponíveis, horário ainda desativado ──
   if (action === 'init' || action === 'back') {
     const days = await availabilityFor(link, ctx, sel);
     record('DATA', 'live', Date.now() - t0, ctx.meta);
-    return { screen, data: { ...respostas, ...bookingScreenData(days, []) } };
+    return { screen, data: { ...respostas, ...bookingScreenData(days, [], '', winFor(link, sel)) } };
   }
 
   // ── Troca de data: horários livres do dia, na mesma tela ──
@@ -721,7 +750,7 @@ async function formFlowStep({ action, screen, data, link, cfg, ctx, t0 }) {
     console.log(`[FLOW-BOOKING] data=${date || '-'} horários=${slots.length} token=${mask(link.token)} ${Date.now() - t0}ms`);
     // Dia sem vaga: a mensagem vai no próprio campo de horário (sem opção falsa)
     const erro = date && !slots.length ? 'Sem horários neste dia' : '';
-    return { screen, data: { ...respostas, ...bookingScreenData(days, slots, erro) } };
+    return { screen, data: { ...respostas, ...bookingScreenData(days, slots, erro, winFor(link, sel)) } };
   }
 
   // ── Conclusão: o agendamento é criado pelo webhook, não pelo endpoint ──
