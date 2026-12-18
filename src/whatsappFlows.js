@@ -287,7 +287,11 @@ async function sendFlowMessage(creds, to, sub, token) {
   return {
     tipo: 'flow_form',
     body: interactive.body.text,
-    flow: { meta_flow_id: params.flow_id, form_name: sub.form_name || '', screen: sub.screen || null, cta: params.flow_cta },
+    flow: {
+      meta_flow_id: params.flow_id, form_name: sub.form_name || '', screen: sub.screen || null, cta: params.flow_cta,
+      // Cabeçalho e rodapé vão para o card do chat junto com o texto
+      header: interactive.header?.text || '', footer: interactive.footer?.text || '',
+    },
     wa_id: data.messages?.[0]?.id || null,
     at: new Date().toISOString(),
   };
