@@ -3,6 +3,7 @@
 // Resposta { sent: true, message_id, media_id } ou { sent: false, error } — em ambos o Railway assumiu o envio.
 const WORKER_SECRET = process.env.WORKER_SECRET;
 const GRAPH = 'https://graph.facebook.com/v22.0';
+const { enqueueMessage } = require('./outboundQueue');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function mediaBytes(media) {
@@ -35,31 +36,20 @@ async function handleManualSend(req, res) {
   for await (const chunk of req) body += chunk;
   const t0 = Date.now();
   try {
-    const { phone_number_id, access_token, payload, media } = JSON.parse(body);
+    const { phone_number_id, access_token, payload, media, key } = JSON.parse(body);
     let media_id;
     if (media) {
       media_id = await uploadMedia(phone_number_id, access_token, media);
       payload[payload.type] = { ...payload[payload.type], id: media_id };
     }
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const r = await fetch(`${GRAPH}/${phone_number_id}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${access_token}` },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(15000),
-      });
-      const data = await r.json();
-      const id = data.messages?.[0]?.id;
-      if (id) {
-        console.log(`[MANUAL-SEND] RAILWAY ENVIOU ${payload.type} para ${payload.to} em ${Date.now() - t0}ms`);
-        return reply(200, { ok: true, sent: true, message_id: id, media_id });
-      }
-      const code = data.error?.code;
-      // Limite da Meta ou instabilidade dela: a mensagem não saiu, tenta de novo
-      if ((code === 130429 || code === 80007 || r.status >= 500) && attempt < 2) { await sleep(1500 * (attempt + 1)); continue; }
-      console.warn('[MANUAL-SEND] Meta recusou:', JSON.stringify(data.error || r.status));
-      return reply(200, { ok: true, sent: false, error: data.error?.message || `HTTP ${r.status}` });
+    // Entra na fila única do número (a mesma das automações e campanhas)
+    const r = await enqueueMessage({ phone_number_id, access_token, payload, key, wait_ms: 25000 });
+    if (r.ok) {
+      console.log(`[MANUAL-SEND] RAILWAY ENVIOU ${payload.type} para ${payload.to} em ${Date.now() - t0}ms`);
+      return reply(200, { ok: true, sent: true, message_id: r.message_id, media_id });
     }
+    console.warn('[MANUAL-SEND] Meta recusou:', r.error);
+    return reply(200, { ok: true, sent: false, error: r.error });
   } catch (e) {
     console.error('[MANUAL-SEND] falhou:', e.message);
     return reply(200, { ok: true, sent: false, error: e.message });

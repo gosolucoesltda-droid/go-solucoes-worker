@@ -5,6 +5,7 @@
 // O Base44 só registra depois: cria o histórico (AutomationLog) e desconta o saldo.
 // ═══════════════════════════════════════════════════════════
 /* global module, require */
+const { enqueueMessage } = require('./outboundQueue');
 const { startDaily } = require('./dailyClaim');
 const { loadCreds } = require('./botSettings');
 const SWEEP_ID = 'sweep_stale_deals';
@@ -45,14 +46,18 @@ async function sendOne(pool, auto, deal, company) {
   const params = templateParams(auto, ctx);
   const template = { name: auto.template_name, language: { code: 'pt_BR' }, ...(params.length ? { components: [{ type: 'body', parameters: params }] } : {}) };
   try {
-    const res = await fetch(`https://graph.facebook.com/v22.0/${creds.phone_number_id}/messages`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creds.access_token}` },
-      body: JSON.stringify({ messaging_product: 'whatsapp', to: digits, type: 'template', template }),
+    // Fila única do número, igual às automações e campanhas
+    const r = await enqueueMessage({
+      phone_number_id: creds.phone_number_id,
+      access_token: creds.access_token,
+      payload: { messaging_product: 'whatsapp', to: digits, type: 'template', template },
+      // mesma automação + mesmo negócio = uma linha só na fila
+      key: `stale:${auto.id}:${deal.id}`,
+      wait_ms: 60000,
     });
-    const data = await res.json();
-    if (data.error) return { status: 'failed', error: data.error.message || JSON.stringify(data.error), cost };
+    if (!r.ok) return { status: 'failed', error: r.error, cost };
     company.balance = balance - cost;
-    return { status: 'sent', wa_id: data.messages?.[0]?.id || null, cost };
+    return { status: 'sent', wa_id: r.message_id || null, cost };
   } catch (e) {
     return { status: 'failed', error: e.message, cost };
   }

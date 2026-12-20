@@ -5,6 +5,7 @@
 // (igual ao Base44). Devolve o que enviou para o Base44 só registrar e
 // continuar o restante do fluxo.
 // ═══════════════════════════════════════════════════════════
+const { enqueueMessage } = require('./outboundQueue');
 const { needsFacts, loadFacts, evalFact, applyFactAction } = require('./crmFacts');
 const { loadDealVars, usesDealVars } = require('./dealVars');
 const { dealDue } = require('./dealDue');
@@ -191,6 +192,12 @@ function payloadFor(to, text, buttons) {
 
 // Imagem por link; áudio baixado e reenviado à Meta como mensagem de voz (igual ao Base44)
 async function metaPost(creds, path, body, json = true) {
+  // Envio de mensagem entra na fila única do número (automações, campanhas, chat e testes)
+  if (path === 'messages') {
+    const r = await enqueueMessage({ phone_number_id: creds.phone_number_id, access_token: creds.access_token, payload: body });
+    if (!r.ok) throw new Error(`Meta: ${r.error}`);
+    return { messages: [{ id: r.message_id }] };
+  }
   const res = await fetch(`https://graph.facebook.com/v22.0/${creds.phone_number_id}/${path}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${creds.access_token}`, ...(json ? { 'Content-Type': 'application/json' } : {}) },

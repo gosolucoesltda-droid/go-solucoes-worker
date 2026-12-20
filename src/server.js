@@ -35,6 +35,7 @@ const { setAiPool } = require('./aiBlock');
 const { handleManualStart } = require('./manualStart');
 const { handleCampaign } = require('./campaign');
 const { handleManualSend } = require('./manualSend');
+const outboundQueue = require('./outboundQueue');
 const { setFactsPool } = require('./crmFacts');
 const { setBotSettingsPool } = require('./botSettings');
 const { serveAudio } = require('./voiceAudio');
@@ -177,6 +178,9 @@ const server = http.createServer(async (req, res) => {
 // pg_connected é o banco de verdade: SELECT 1 no pool com limite de 2s.
 // O cliente de LISTEN/NOTIFY tem campo próprio (listen_connected).
 async function healthHandler(req, res) {
+  // Página pública: só se está funcionando. O detalhe (números, filas, erros)
+  // aparece só com a chave secreta do worker no cabeçalho Authorization.
+  const authed = (req.headers.authorization || '') === `Bearer ${WORKER_SECRET}`;
   const t0 = Date.now();
   let dbOk = false;
   let dbError = null;
@@ -196,9 +200,18 @@ async function healthHandler(req, res) {
   const dbMs = Date.now() - t0;
 
   res.writeHead(200, { 'Content-Type': 'application/json' });
+  if (!authed) {
+    return res.end(JSON.stringify({
+      ok: true,
+      worker_id: WORKER_ID,
+      uptime: process.uptime(),
+      at: new Date().toISOString(),
+    }));
+  }
   res.end(JSON.stringify({
     ok: true,
     worker_id: WORKER_ID,
+    at: new Date().toISOString(),
     pg_connected: dbOk,
     pg_latency_ms: dbMs,
     pg_error: dbError,
@@ -208,6 +221,7 @@ async function healthHandler(req, res) {
     is_processing: isProcessing,
     voice_ready: !!process.env.RAILWAY_PUBLIC_DOMAIN,
     deal_due: dealDueStatus,
+    outbound: await outboundQueue.stats(),
     stats,
     uptime: process.uptime(),
   }));
@@ -358,6 +372,7 @@ async function connectPostgres() {
     setTypingPool(pgPool);
     setBotSettingsPool(pgPool);
     setAiPool(pgPool);
+    outboundQueue.setQueuePool(pgPool);  // fila de envio no Supabase (sem Redis)
   }
 
   // ── Cliente dedicado para LISTEN/NOTIFY ──

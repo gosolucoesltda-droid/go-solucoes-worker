@@ -4,31 +4,22 @@ const WORKER_SECRET = process.env.WORKER_SECRET;
 const APP_URL = process.env.APP_URL || 'https://gocrm.base44.app';
 const CONCURRENCY = 8;
 const FLUSH_EVERY = 50;
+const { enqueueMessage } = require('./outboundQueue');
 const running = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function sendOne(job, s) {
   const template = { name: job.template.name, language: { code: job.template.language || 'pt_BR' }, ...(s.components?.length ? { components: s.components } : {}) };
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const res = await fetch(`https://graph.facebook.com/v22.0/${job.phone_number_id}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${job.access_token}` },
-        body: JSON.stringify({ messaging_product: 'whatsapp', to: s.phone, type: 'template', template }),
-        signal: AbortSignal.timeout(20000),
-      });
-      const data = await res.json();
-      const id = data.messages?.[0]?.id;
-      if (id) return { wa_id: id };
-      const code = data.error?.code;
-      // Limite de envio da Meta ou instabilidade: espera e tenta de novo
-      if ((code === 130429 || code === 80007 || res.status >= 500) && attempt < 2) { await sleep(2000 * (attempt + 1)); continue; }
-      return { error: data.error?.message || `HTTP ${res.status}` };
-    } catch (e) {
-      if (attempt < 2) { await sleep(2000); continue; }
-      return { error: e.message };
-    }
-  }
+  // Mesma fila única do número: campanha, automação e chat não se atropelam
+  const r = await enqueueMessage({
+    phone_number_id: job.phone_number_id,
+    access_token: job.access_token,
+    payload: { messaging_product: 'whatsapp', to: s.phone, type: 'template', template },
+    // mesma campanha + mesmo contato = uma linha só na fila (nunca sai duas vezes)
+    key: `campaign:${job.campaign_id}:${s.phone}`,
+    wait_ms: 900000,
+  });
+  return r.ok ? { wa_id: r.message_id } : { error: r.error };
 }
 
 async function report(job, results, totals, done) {
