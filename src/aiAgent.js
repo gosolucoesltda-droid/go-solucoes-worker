@@ -234,7 +234,8 @@ async function processAi(pool, p) {
     let json = null;
     try { json = JSON.parse(raw); } catch { const m = raw.match(/\{[\s\S]*\}/); if (m) try { json = JSON.parse(m[0]); } catch {} }
     if (json) {
-      send = json.message || raw;
+      // Nunca enviar o JSON cru: "message" vazio significa que a resposta vem dos blocos seguintes
+      send = String(json.message ?? '').trim();
       if (isCond) {
         const nullGoal = json.matched_goal == null;
         const goal = String(json.matched_goal || '').trim();
@@ -257,7 +258,8 @@ async function processAi(pool, p) {
       }
       for (const v of outVars) if (v.ai_field && v.variable_name && json[v.ai_field] !== undefined) mapped[v.variable_name] = json[v.ai_field];
     } else {
-      send = raw;
+      // JSON quebrado não vira mensagem para o cliente
+      send = /^\s*[\{\[]/.test(raw) ? '' : raw;
       if (isCond) { const r = matchByLabel(conds, text, send); if (r) { branch = r.matched.id; saveVars(r.matched, null); } }
     }
   } else send = raw;

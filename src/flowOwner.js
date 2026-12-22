@@ -102,7 +102,10 @@ function finalState(fast, flow, ctx) {
     c._wait_config = {
       type: 'flow_form', form_id: sub.form_id || null, form_name: sub.form_name || '',
       meta_flow_id: sub.meta_flow_id || null, screen: sub.screen || null, fields: sub.fields || [],
-      next_node_id: sub.on_success_next ?? sub.next_node_id ?? nodeNext ?? null,
+      // Saídas do bloco: "Respondeu" e "Erro". Sem elas a resposta cairia sempre no "Próximo passo".
+      next_node_success_id: sub.on_success_next ?? node?.next_node_success_id ?? d.next_node_success_id ?? null,
+      next_node_error_id: node?.next_node_error_id ?? d.next_node_error_id ?? null,
+      next_node_id: sub.next_node_id ?? nodeNext ?? null,
       next_node_timeout_id: sub.on_timeout_next ?? timeoutNext ?? null,
     };
     return { status: 'waiting', current: stopId, ctx: c, steps: executed.length };

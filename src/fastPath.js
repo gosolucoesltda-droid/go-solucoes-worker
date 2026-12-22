@@ -143,6 +143,8 @@ function isSupported(node, vars, waitLeft = MAX_WAIT_MS) {
   if (!node || node.type !== 'message') return false;
   const subs = (node.data || node.config || {}).sub_blocks || [];
   if (!subs.length) return false;
+  // Galeria de fotos: várias mensagens no mesmo bloco → fica com o Base44, que envia todas
+  if (subs.some((s) => s.type === 'image' && s.image_mode === 'gallery')) return false;
   if (subs.some((s) => s.type === 'template' && !templateOk(s, vars))) return false;
   if (subs.reduce((t, s) => t + subWaitMs(s), 0) > waitLeft) return false;
   return subs.every((s) => s.type === 'delay' || s.type === 'typing' || s.type === 'template' ||

@@ -94,13 +94,16 @@ function evalFact(field, filter, f) {
   if (!FACT_FIELDS.includes(field) || !f || f.stale) return undefined;
   const { operator: op, value } = filter;
   const deals = f.open_deals || [];
+  // Vários negócios abertos: a regra vale para QUALQUER um deles e "Está vazio" só quando
+  // nenhum tem o campo preenchido (mesma regra do motor no Base44).
+  const dealRule = (test) => (op === 'empty' ? !deals.some(test) : deals.some(test));
   switch (field) {
     case 'funnel_stage': { const has = deals.some((d) => d.stage_id === (filter.stage_id || value)); return op === 'is_in' || op === 'in_stage' ? has : !has; }
-    case 'deal_title': return compareText(deals[0]?.title, op, value);
-    case 'deal_responsible': return compareText(deals[0]?.responsible, op, value);
-    case 'deal_date': return compareDate(deals[0]?.due_date, op, value);
-    case 'deal_created': return compareDate(deals[0]?.created, op, value);
-    case 'deal_value': return compareNumber(deals[0]?.value || 0, op, value);
+    case 'deal_title': return dealRule((d) => compareText(d.title, op, value));
+    case 'deal_responsible': return dealRule((d) => compareText(d.responsible, op, value));
+    case 'deal_date': return dealRule((d) => compareDate(d.due_date, op, value));
+    case 'deal_created': return dealRule((d) => compareDate(d.created, op, value));
+    case 'deal_value': return dealRule((d) => compareNumber(d.value || 0, op, value));
     case 'deal_exists': return op === 'is_true' ? deals.length > 0 : deals.length === 0;
     case 'has_open_task': return op === 'is_true' ? f.has_open_task === true : f.has_open_task !== true;
     case 'has_overdue_task': return op === 'is_true' ? f.has_overdue_task === true : f.has_overdue_task !== true;
