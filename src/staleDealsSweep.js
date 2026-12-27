@@ -2,7 +2,7 @@
 // Negócios parados na etapa (automação do funil "após X horas na etapa") — mesmas regras do
 // Base44 (processStaleDealsAutomations + triggerAutomation), lendo tudo do Supabase e enviando
 // o modelo direto pela Meta. Uma vez por dia a partir das 9h (Brasília).
-// O Base44 só registra depois: cria o histórico (AutomationLog) e desconta o saldo.
+// O Base44 só registra depois: cria o histórico (AutomationLog).
 // ═══════════════════════════════════════════════════════════
 /* global module, require */
 const { enqueueMessage } = require('./outboundQueue');
@@ -32,8 +32,6 @@ async function sendOne(pool, auto, deal, company) {
   const cost = PRICES[String(auto.template_category || 'UTILITY').toUpperCase()] ?? PRICES.UTILITY;
   const creds = await credsFor(pool, auto.company_id, deal.connection_id);
   if (!creds) return { status: 'skipped', error: 'WhatsApp não conectado', cost };
-  const balance = Number(company.balance) || 0;
-  if (balance < cost) return { status: 'skipped', error: `Saldo insuficiente (R$ ${balance.toFixed(2)} disponível, R$ ${cost.toFixed(2)} necessário)`, cost };
   const digits = String(deal.contact_phone).replace(/\D/g, '');
   const { rows: [contact] } = await pool.query(
     `select nome from crm_contacts where company_id = $1 and telefone in ($2, $3) order by (connection_id = $4) desc nulls last limit 1`,
@@ -56,7 +54,6 @@ async function sendOne(pool, auto, deal, company) {
       wait_ms: 60000,
     });
     if (!r.ok) return { status: 'failed', error: r.error, cost };
-    company.balance = balance - cost;
     return { status: 'sent', wa_id: r.message_id || null, cost };
   } catch (e) {
     return { status: 'failed', error: e.message, cost };
@@ -94,13 +91,12 @@ async function runStaleDeals(pool) {
            automation_name = $8, template_name = $9, cost = $10, reported = false, updated_at = now()
          where automation_id = $1 and deal_id = $2`,
         [auto.id, deal.id, r.status, r.error || null, r.wa_id || null, auto.company_id, deal.contact_phone, auto.name, auto.template_name, r.status === 'sent' ? r.cost : 0]);
-      if (r.status === 'sent') await pool.query(`update companies set balance = balance - $2 where id = $1`, [auto.company_id, r.cost]);
     }
   }
   return res;
 }
 
-// Base44 registra o histórico e desconta o saldo (envios ainda não informados)
+// Base44 registra o histórico (envios ainda não informados)
 async function reportPending(pool, callBase44Function) {
   const { rows } = await pool.query(
     `select * from crm_funnel_automation_sends where reported = false and status in ('sent', 'failed', 'skipped') and company_id is not null order by updated_at limit 200`);

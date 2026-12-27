@@ -253,8 +253,9 @@ function compareText(actual, op, value) {
     case 'not_contains': return !a.includes(v);
     case 'starts_with': return a.startsWith(v);
     case 'ends_with': return a.endsWith(v);
-    case 'empty': case 'is_empty': return !actual;
-    case 'not_empty': case 'is_not_empty': return !!actual;
+    // Vazio ignora espaços, igual ao motor do Base44
+    case 'empty': case 'is_empty': return !normText(actual);
+    case 'not_empty': case 'is_not_empty': return !!normText(actual);
     default: return undefined;
   }
 }

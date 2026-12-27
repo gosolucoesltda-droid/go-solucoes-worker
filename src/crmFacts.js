@@ -57,9 +57,15 @@ function compareNumber(actual, op, value) {
   }
 }
 
+// "Está vazio" / "Não está vazio" (aceita as duas grafias do editor)
+const isEmptyOp = (op) => op === 'empty' || op === 'is_empty';
+const isNotEmptyOp = (op) => op === 'not_empty' || op === 'is_not_empty';
+
 function compareText(actual, op, value) {
   const a = normText(actual);
   const v = normText(value);
+  if (isEmptyOp(op)) return !a;
+  if (isNotEmptyOp(op)) return !!a;
   switch (op) {
     case 'equals': return a === v;
     case 'not_equals': return a !== v;
@@ -67,8 +73,6 @@ function compareText(actual, op, value) {
     case 'not_contains': return !a.includes(v);
     case 'starts_with': return a.startsWith(v);
     case 'ends_with': return a.endsWith(v);
-    case 'empty': return !a;
-    case 'not_empty': return !!a;
     default: return false;
   }
 }
@@ -77,14 +81,14 @@ function compareText(actual, op, value) {
 const day = (v) => String(v || '').slice(0, 10);
 function compareDate(actual, op, value) {
   const a = day(actual), v = day(value);
-  if (!a) return op === 'empty';
+  if (isEmptyOp(op)) return !a;
+  if (isNotEmptyOp(op)) return !!a;
+  if (!a) return false;
   switch (op) {
     case 'before': return a < v;
     case 'after': return a > v;
     case 'equals': return a === v;
     case 'not_equals': return a !== v;
-    case 'empty': return false;
-    case 'not_empty': return true;
     default: return false;
   }
 }
@@ -96,7 +100,8 @@ function evalFact(field, filter, f) {
   const deals = f.open_deals || [];
   // Vários negócios abertos: a regra vale para QUALQUER um deles e "Está vazio" só quando
   // nenhum tem o campo preenchido (mesma regra do motor no Base44).
-  const dealRule = (test) => (op === 'empty' ? !deals.some(test) : deals.some(test));
+  // "Está vazio" = nenhum negócio aberto tem o campo preenchido (sem negócio aberto também é vazio)
+  const dealRule = (test) => (isEmptyOp(op) ? !deals.some((d) => !test(d)) : deals.some(test));
   switch (field) {
     case 'funnel_stage': { const has = deals.some((d) => d.stage_id === (filter.stage_id || value)); return op === 'is_in' || op === 'in_stage' ? has : !has; }
     case 'deal_title': return dealRule((d) => compareText(d.title, op, value));
