@@ -944,6 +944,25 @@ function startTimeoutChecks() {
 }
 
 // ═══════════════════════════════════════════════════════════
+// CAMPANHAS AGENDADAS — o app dispara as que chegaram no horário
+// ═══════════════════════════════════════════════════════════
+
+function startScheduledCampaigns() {
+  let running = false;
+  setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      await callBase44Function('processScheduledCampaigns', {});
+    } catch (e) {
+      console.warn('[CAMPAIGN_SCHEDULE] erro:', e.message);
+    } finally {
+      running = false;
+    }
+  }, 60000);
+}
+
+// ═══════════════════════════════════════════════════════════
 // HEARTBEAT
 // ═══════════════════════════════════════════════════════════
 
@@ -995,6 +1014,7 @@ async function main() {
   startReconciliation();
   startHeartbeat();
   startTimeoutChecks();
+  startScheduledCampaigns();
   startWebhookRetries(() => pgPool);
   startWaitWatcher(pgPool, callBase44Function);
   startTimeoutWatcher(pgPool, callBase44Function);
